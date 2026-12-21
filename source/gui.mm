@@ -322,6 +322,22 @@ struct TsBox
     bool    bpmChanged = false;   ///< BPM 变化点（右上角橙色小圆点）
 };
 
+// 方块里紧随拍号显示的速度读数（如「♩=120」）。让用户不点开也能看出：
+// 这个方块管的不只是拍号，还连着该小节的演奏速度（点开可改）。
+static const CGFloat kTsBpmGap = 4.0;
+static NSString* tsBpmLabel (double bpm)
+{
+    int v = (int) std::lround (bpm);
+    if (v < 1) v = 1;
+    return [NSString stringWithFormat:@"♩=%d", v];
+}
+
+// 波形区通用悬停提示（拍号方块以外的区域用；方块上有逐块的专门提示）
+static NSString* const kWaveHint =
+    @"滚轮左右平移 · ⌥滚轮缩放 · 双击全览 · "
+    @"按住拖动=平移视图 · ⌥拖动或⌘拖动=改起始偏移（配合 ⇧ 微调）· "
+    @"点顶部拍号块=改该小节的拍号 / 速度";
+
 static void layoutTsBoxes (const std::vector<ap::BarMark>& bars, NSRect full,
                            double v0, double v1, std::vector<TsBox>& out)
 {
@@ -340,8 +356,12 @@ static void layoutTsBoxes (const std::vector<ap::BarMark>& bars, NSRect full,
         const CGFloat x = NSMinX (full) + (CGFloat) ((m.startSec - v0) * pxPerSec);
 
         NSString* label = [NSString stringWithFormat:@"%d/%d", m.beats, m.denom];
-        const CGFloat tw = [label sizeWithAttributes:attrs].width;
-        const CGFloat w  = std::max<CGFloat> (26.0, tw + 10.0);
+        NSString* tempo = tsBpmLabel (m.bpm);
+        const CGFloat tw = [label sizeWithAttributes:attrs].width
+                         + kTsBpmGap
+                         + [tempo sizeWithAttributes:attrs].width;
+        // 有 BPM 变化点时右上角要画小圆点，右侧多留一点空隙免得压住数字
+        const CGFloat w  = std::max<CGFloat> (26.0, tw + 10.0 + (m.bpmChanged ? 6.0 : 0.0));
 
         TsBox b;
         // 画面最左端的方块（例如负偏移时的第 1 小节）若一半露在画面外，往里挪到完整可见
@@ -450,6 +470,8 @@ static ap::PlugView::Backend* safeBackend (ap::PlugView::Backend* b)
 - (void)stopDrag;
 - (double)viewStartSec;        ///< 当前视野起点（秒），只读 —— 自测与状态展示用
 - (double)viewLenSec;          ///< 当前视野跨度（秒），只读 —— 自测用（默认视野断言）
+- (NSString*)view:(NSView*)view stringForToolTip:(NSToolTipTag)tag
+            point:(NSPoint)point userData:(void*)data;   ///< 拍号方块悬停说明
 @end
 
 @implementation WaveformView
@@ -766,6 +788,23 @@ static ap::PlugView::Backend* safeBackend (ap::PlugView::Backend* b)
     return boxes;
 }
 
+// 悬停提示：停在拍号方块上 → 说明点它能改该小节的拍号与速度（含当前值）；
+// 其它区域沿用通用操作提示。方块的悬停/点击命中与绘制共用同一份布局。
+- (NSString*)view:(NSView*)view stringForToolTip:(NSToolTipTag)tag
+            point:(NSPoint)point userData:(void*)data
+{
+    (void) view; (void) tag; (void) data;
+    std::vector<TsBox> boxes = [self timeSigBoxes];
+    for (const TsBox& b : boxes)
+    {
+        if (NSPointInRect (point, b.rect))
+            return [NSString stringWithFormat:
+                    @"点击打开第 %d 小节：设置拍号与速度（当前 %d/%d · ♩=%d）",
+                    b.bar, b.beats, b.denom, (int) std::lround (b.bpm)];
+    }
+    return kWaveHint;
+}
+
 //------------------------------------------------------------------------------
 // 只读自测访问器：给 gui_repro（离屏复现程序）用。
 //
@@ -826,6 +865,13 @@ static ap::PlugView::Backend* safeBackend (ap::PlugView::Backend* b)
     NSDictionary* dark  = @{ NSFontAttributeName : [NSFont systemFontOfSize:9],
                              NSForegroundColorAttributeName :
                                  [NSColor colorWithCalibratedWhite:0.10 alpha:1.0] };
+    // 速度读数用弱一档的颜色：仍是同一个方块的第二项信息，但不抢拍号的视觉重心
+    NSDictionary* lightBpm = @{ NSFontAttributeName : [NSFont systemFontOfSize:9],
+                                NSForegroundColorAttributeName :
+                                    [NSColor colorWithCalibratedWhite:0.68 alpha:1.0] };
+    NSDictionary* darkBpm  = @{ NSFontAttributeName : [NSFont systemFontOfSize:9],
+                                NSForegroundColorAttributeName :
+                                    [NSColor colorWithCalibratedWhite:0.22 alpha:1.0] };
 
     for (const TsBox& b : boxes)
     {
@@ -845,11 +891,18 @@ static ap::PlugView::Backend* safeBackend (ap::PlugView::Backend* b)
         [p stroke];
 
         NSString*     label = [NSString stringWithFormat:@"%d/%d", b.beats, b.denom];
+        NSString*     tempo = tsBpmLabel (b.bpm);
         NSDictionary* a     = b.changed ? dark : light;
+        NSDictionary* ab    = b.changed ? darkBpm : lightBpm;
         NSSize        ts    = [label sizeWithAttributes:a];
-        [label drawAtPoint:NSMakePoint (NSMidX (b.rect) - ts.width / 2.0,
-                                        NSMidY (b.rect) - ts.height / 2.0)
+        NSSize        tp    = [tempo sizeWithAttributes:ab];
+        const CGFloat total = ts.width + kTsBpmGap + tp.width;
+        const CGFloat x0    = NSMidX (b.rect) - total / 2.0;
+        [label drawAtPoint:NSMakePoint (x0, NSMidY (b.rect) - ts.height / 2.0)
             withAttributes:a];
+        [tempo drawAtPoint:NSMakePoint (x0 + ts.width + kTsBpmGap,
+                                        NSMidY (b.rect) - tp.height / 2.0)
+            withAttributes:ab];
 
         // BPM 变化点：方块右上角一个小圆点（独立于拍号变化的整块橙色）
         if (b.bpmChanged)
@@ -1882,12 +1935,15 @@ struct UpPopupState
 {
     std::string title;
     std::vector<std::string> lines;
+    std::string notes;         ///< 更新内容（Release 正文整理后的纯文本；空 = 不显示该区块）
     std::vector<int> actionIds;
     int  primaryAction = -1;
     bool canDismiss = true;
     NSRect box = NSZeroRect;
     NSRect closeRect = NSZeroRect;
     NSRect progressRect = NSZeroRect;
+    NSRect dividerRect = NSZeroRect;
+    NSRect notesRect = NSZeroRect;
     std::vector<UpBtn> btns;
     std::vector<NSRect> lineRects;
     double progress = -1.0;   ///< <0 = 不显示进度条
@@ -1928,6 +1984,17 @@ static NSDictionary* upDimAttrs ()
               NSForegroundColorAttributeName :
                   [NSColor colorWithCalibratedWhite:0.60 alpha:1.0] };
 }
+// 更新内容正文：比状态行略小、比说明文字略亮；超出高度时末行省略号截断
+static NSDictionary* upNotesAttrs ()
+{
+    NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
+    ps.lineBreakMode = NSLineBreakByTruncatingTail;
+    ps.lineSpacing = 2.0;
+    return @{ NSFontAttributeName : [NSFont systemFontOfSize:10.5],
+              NSForegroundColorAttributeName :
+                  [NSColor colorWithCalibratedWhite:0.74 alpha:1.0],
+              NSParagraphStyleAttributeName : ps };
+}
 static NSDictionary* upBtnTextAttrs (int style)
 {
     NSColor* c = (style == 1) ? [NSColor colorWithCalibratedWhite:0.10 alpha:1.0]
@@ -1948,7 +2015,7 @@ static const CGFloat kUpPadX = 18.0;
 - (instancetype)initWithDelegate:(id<UpdatePopupDelegate>)d;
 - (void)showTitle:(NSString*)title lines:(NSArray<NSString*>*)lines
           actions:(NSArray<NSNumber*>*)actions primary:(int)primaryAction
-       canDismiss:(BOOL)canDismiss progress:(double)prog;
+       canDismiss:(BOOL)canDismiss progress:(double)prog notes:(NSString*)notes;
 - (void)hidePopup;
 - (BOOL)isVisible;
 - (void)updateProgress:(double)p;
@@ -1989,6 +2056,8 @@ static const CGFloat kUpPadX = 18.0;
     _ps->btns.clear ();
     _ps->lineRects.clear ();
     _ps->progressRect = NSZeroRect;
+    _ps->dividerRect = NSZeroRect;
+    _ps->notesRect = NSZeroRect;
 
     NSStringDrawingOptions wopts = NSStringDrawingUsesLineFragmentOrigin;
 
@@ -2006,6 +2075,18 @@ static const CGFloat kUpPadX = 18.0;
         textH += h + ((i < 2) ? 6.0 : 3.0);
     }
     if (!_ps->lines.empty ()) textH -= (_ps->lines.size () <= 2) ? 6.0 : 3.0;
+
+    // ---- 更新内容（Release 正文整理成的纯文本；空则整段不显示）----
+    const bool hasNotes = !_ps->notes.empty ();
+    CGFloat notesH = 0.0;
+    if (hasNotes)
+    {
+        NSString* n = [NSString stringWithUTF8String:_ps->notes.c_str ()];
+        if (!n) n = @"";
+        const NSRect nr = [n boundingRectWithSize:NSMakeSize (textW, 600.0) options:wopts
+                                       attributes:upNotesAttrs ()];
+        notesH = std::min<CGFloat> (std::ceil (nr.size.height), 110.0);   // 最多约 6 行，剩余省略
+    }
 
     // ---- 按钮 ----
     struct BtnSpec { int action; CGFloat w; int style; };
@@ -2046,6 +2127,7 @@ static const CGFloat kUpPadX = 18.0;
     const CGFloat padTop = 14.0, titleH = 18.0, titleGap = 8.0, padBottom = 14.0;
     const CGFloat boxW = kUpCardContentW + kUpPadX * 2.0;
     const CGFloat boxH = padTop + titleH + titleGap + textH
+                       + (hasNotes ? (14.0 + notesH) : 0.0)
                        + (hasProg ? 14.0 : 0.0)
                        + (hasBtns ? 14.0 + btnH : 0.0) + padBottom;
 
@@ -2062,6 +2144,16 @@ static const CGFloat kUpPadX = 18.0;
         y += lineHs[i] + ((i < 2) ? 6.0 : 3.0);
     }
     if (!_ps->lines.empty ()) y -= (_ps->lines.size () <= 2) ? 6.0 : 3.0;
+
+    // ---- 更新内容区块（细分隔线 + 正文）----
+    if (hasNotes)
+    {
+        y += 6.0;
+        _ps->dividerRect = NSMakeRect (_ps->box.origin.x + kUpPadX, y, textW, 1.0);
+        y += 8.0;
+        _ps->notesRect = NSMakeRect (_ps->box.origin.x + kUpPadX, y, textW, notesH);
+        y += notesH;
+    }
 
     // ---- 进度条 ----
     if (hasProg)
@@ -2102,12 +2194,13 @@ static const CGFloat kUpPadX = 18.0;
 
 - (void)showTitle:(NSString*)title lines:(NSArray<NSString*>*)lines
           actions:(NSArray<NSNumber*>*)actions primary:(int)primaryAction
-       canDismiss:(BOOL)canDismiss progress:(double)prog
+       canDismiss:(BOOL)canDismiss progress:(double)prog notes:(NSString*)notes
 {
     _ps->title = title ? [title UTF8String] : "";
     _ps->lines.clear ();
     for (NSString* l in lines)
         if (l) _ps->lines.push_back ([l UTF8String]);
+    _ps->notes = notes ? [notes UTF8String] : "";
     _ps->actionIds.clear ();
     for (NSNumber* a in actions)
         _ps->actionIds.push_back ([a intValue]);
@@ -2231,6 +2324,17 @@ static const CGFloat kUpPadX = 18.0;
         NSString* s = [NSString stringWithUTF8String:_ps->lines[i].c_str ()];
         NSDictionary* a = (i < 2) ? upStrongAttrs () : upDimAttrs ();
         [s drawWithRect:_ps->lineRects[i] options:wopts attributes:a];
+    }
+
+    // ---- 更新内容（分隔线 + 正文）----
+    if (!_ps->notes.empty () && _ps->notesRect.size.height > 0.0)
+    {
+        [[NSColor colorWithCalibratedWhite:0.28 alpha:1.0] setFill];
+        NSRectFill (_ps->dividerRect);
+        NSString* n = [NSString stringWithUTF8String:_ps->notes.c_str ()];
+        if (n)
+            [n drawWithRect:_ps->notesRect options:NSStringDrawingUsesLineFragmentOrigin
+                 attributes:upNotesAttrs ()];
     }
 
     // ---- 进度条 ----
@@ -2453,6 +2557,7 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
 - (std::string)downloadUrl;
 - (std::string)statusTitle;
 - (std::vector<std::string>)statusLines;
+- (std::string)releaseNotes;   ///< 发现新版本时：Release 正文整理后的更新内容（可能为空）
 - (std::vector<int>)actions;
 @end
 
@@ -2461,6 +2566,7 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
 - (void)failCheck;
 - (void)beginCheck;
 - (void)fetchByRedirect;
+- (void)fetchAtomNotesForTag:(NSString*)tag;
 - (void)handleRelease:(const ap::update::Release&)rel;
 - (void)startNextCandidate;
 @end
@@ -2607,9 +2713,38 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
                               + "/releases/download/" + tag + "/" + a.name;
                     }
                     [self handleRelease:rel];
+                    [self fetchAtomNotesForTag:[NSString stringWithUTF8String:tag.c_str ()]];
                 }
                 else
                     [self failCheck];
+            });
+        }];
+    [t resume];
+}
+
+// API 被限流 / 不可达时（上面走重定向兜底拿到 tag），再从 releases.atom 补取更新说明。
+// 与 github.com 同域、不吃 API 配额；取不到就保持无正文（弹层照常可用，只是少一段日志）。
+- (void)fetchAtomNotesForTag:(NSString*)tag
+{
+    if (!tag || tag.length == 0) return;
+    NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:[NSString stringWithUTF8String:ap::update::kReleasesAtomUrl]]
+                                                    cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                timeoutInterval:8.0];
+    [req setValue:@"DaweiDrumScore-Updater" forHTTPHeaderField:@"User-Agent"];
+    NSURLSessionDataTask* t = [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData* data, NSURLResponse* resp, NSError* err) {
+            NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]]
+                           ? [(NSHTTPURLResponse*) resp statusCode] : 0;
+            if (err || code < 200 || code >= 300 || !data || data.length == 0) return;
+            const std::string xml ((const char*) data.bytes, (size_t) data.length);
+            const std::string notes = ap::update::extractAtomReleaseNotes (xml, [tag UTF8String]);
+            if (notes.empty ()) return;
+            dispatch_async (dispatch_get_main_queue (), ^{
+                if (!_hasRelease) return;
+                if (_release.tag != std::string ([tag UTF8String])) return;
+                _release.notes = notes;
+                [self notify];
             });
         }];
     [t resume];
@@ -2887,6 +3022,14 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
     return v;
 }
 
+// 发现新版本时：把 Release 正文整理成弹层里能直接读的更新内容说明。
+// API 被限流/被墙走重定向兜底时没有正文 → 返回空串，弹层不显示该区块。
+- (std::string)releaseNotes
+{
+    if (_state != kUpAvailable || !_hasRelease) return std::string ();
+    return ap::update::releaseNotesPlain (_release.notes);
+}
+
 // 当前状态对应的按钮（0 关闭，1 检查更新，2 下载并更新，3 打开发布页，4 复制链接，5 取消下载）
 - (std::vector<int>)actions
 {
@@ -3022,9 +3165,7 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
         _st->wave.autoresizingMask = NSViewWidthSizable;   // 面板变宽 → 波形区跟着变宽
         [_st->wave setPanel:(__bridge void*) self];
         [self addSubview:_st->wave];
-        _st->wave.toolTip = @"滚轮左右平移 · ⌥滚轮缩放 · 双击全览 · "
-                            @"按住拖动=平移视图 · ⌥拖动或⌘拖动=改起始偏移（配合 ⇧ 微调）· "
-                            @"点顶部拍号块=改该小节的拍号 / 速度";
+        _st->wave.toolTip = kWaveHint;
 
         // ---- 时间 + 缩放 + 显示开关 ----
         _st->timeLabel = [self label:@"0:00 / 0:00" size:11 align:NSTextAlignmentLeft];
@@ -3607,9 +3748,14 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
     const BOOL dismissable = (st != kUpDownloading && st != kUpInstalling);
     double prog = (st == kUpDownloading) ? [_upManager progress] : -1.0;
 
+    const std::string notes = [_upManager releaseNotes];
+    NSString* notesStr = notes.empty ()
+                             ? nil
+                             : [NSString stringWithUTF8String:notes.c_str ()];
+
     [_st->upPopup showTitle:title lines:arr actions:actArr
                     primary:[_upManager primaryAction]
-                 canDismiss:dismissable progress:prog];
+                 canDismiss:dismissable progress:prog notes:notesStr];
     [self addSubview:_st->upPopup positioned:NSWindowAbove relativeTo:nil];
 }
 

@@ -25,6 +25,7 @@ inline constexpr const char* kRepoSlug        = "780566922/dawei-drumscore";
 inline constexpr const char* kReleasesPageUrl = "https://github.com/780566922/dawei-drumscore/releases";
 inline constexpr const char* kLatestApiUrl    = "https://api.github.com/repos/780566922/dawei-drumscore/releases/latest";
 inline constexpr const char* kLatestRedirectUrl = "https://github.com/780566922/dawei-drumscore/releases/latest";
+inline constexpr const char* kReleasesAtomUrl = "https://github.com/780566922/dawei-drumscore/releases.atom";
 
 /// 下载加速前缀（与屏幕绘制工具同一批）；下载时先走镜像，再直连。
 inline const std::vector<std::string>& mirrorPrefixes ()
@@ -51,6 +52,7 @@ struct Release
     std::string        tag;
     std::string        version;   ///< 去掉 v 前缀
     std::string        htmlUrl;
+    std::string        notes;     ///< Release 正文（Markdown，来自 API 的 body 字段；可能为空）
     std::vector<Asset> assets;
 };
 
@@ -326,6 +328,7 @@ inline bool parseLatestRelease (const std::string& json, Release& out)
     out.htmlUrl = root.stringAt ("html_url");
     if (out.htmlUrl.empty ())
         out.htmlUrl = std::string (kReleasesPageUrl) + "/tag/" + out.tag;
+    out.notes = root.stringAt ("body");
 
     const Json* assets = root.find ("assets");
     if (assets && assets->type == Json::Array)
@@ -345,6 +348,285 @@ inline bool parseLatestRelease (const std::string& json, Release& out)
         }
     }
     return true;
+}
+
+/// 把 GitHub Release 的 Markdown 正文整理成适合更新弹层展示的纯文本：
+///   · 只取「更新内容」部分：遇到「安装 / 下载 / Installation」分节标题即截断
+///     （那些是安装说明，弹层里已经有按钮和提示，不必重复占篇幅）
+///   · 去掉 Markdown 记号：# 标题、** 加粗、行内代码反引号、--- 分隔线；
+///     列表项 "- / * / +" 换成 "• "
+///   · 连续空行压成一个；超过 maxChars 字节时在 UTF-8 字符边界截断并加「…」
+/// 纯函数、无平台依赖：三端界面与验证器共用同一份。
+inline std::string releaseNotesPlain (const std::string& body, size_t maxChars = 480)
+{
+    auto trim = [] (const std::string& x) -> std::string
+    {
+        size_t a = 0, b = x.size ();
+        while (a < b && (x[a] == ' ' || x[a] == '\t')) ++a;
+        while (b > a && (x[b - 1] == ' ' || x[b - 1] == '\t')) --b;
+        return x.substr (a, b - a);
+    };
+
+    std::vector<std::string> lines;
+    bool stop = false;
+    size_t pos = 0;
+    while (pos <= body.size () && !stop)
+    {
+        size_t nl = body.find ('\n', pos);
+        if (nl == std::string::npos) nl = body.size ();
+        std::string line = body.substr (pos, nl - pos);
+        pos = nl + 1;
+        if (!line.empty () && line.back () == '\r') line.pop_back ();
+        line = trim (line);
+
+        if (line.empty ())
+        {
+            if (!lines.empty () && !lines.back ().empty ()) lines.push_back (std::string ());
+            continue;
+        }
+
+        if (line[0] == '#')
+        {
+            size_t k = 0;
+            while (k < line.size () && line[k] == '#') ++k;
+            const std::string head = trim (line.substr (k));
+            if (head.find ("安装") != std::string::npos
+                || head.find ("下载") != std::string::npos
+                || head.find ("Install") != std::string::npos
+                || head.find ("Download") != std::string::npos)
+            {
+                stop = true;
+                break;
+            }
+            line = head;
+        }
+        else if (line.size () >= 2
+                 && (line[0] == '-' || line[0] == '*' || line[0] == '+')
+                 && (line[1] == ' ' || line[1] == '\t'))
+        {
+            line = "• " + trim (line.substr (2));
+        }
+        else if (line == "---" || line == "***" || line == "___")
+        {
+            continue;
+        }
+
+        std::string clean;
+        clean.reserve (line.size ());
+        for (size_t i = 0; i < line.size (); ++i)
+        {
+            if (line[i] == '*' && i + 1 < line.size () && line[i + 1] == '*') { ++i; continue; }
+            if (line[i] == '`') continue;
+            clean.push_back (line[i]);
+        }
+        clean = trim (clean);
+        if (!clean.empty ())
+            lines.push_back (clean);
+        else if (!lines.empty () && !lines.back ().empty ())
+            lines.push_back (std::string ());
+    }
+    while (!lines.empty () && lines.back ().empty ()) lines.pop_back ();
+
+    std::string text;
+    for (size_t i = 0; i < lines.size (); ++i)
+    {
+        if (i) text.push_back ('\n');
+        text += lines[i];
+    }
+
+    if (maxChars > 0 && text.size () > maxChars)
+    {
+        size_t cut = maxChars;
+        while (cut > 0 && ((unsigned char) text[cut] & 0xC0) == 0x80) --cut;   // 不切断 UTF-8 字符
+        text.resize (cut);
+        while (!text.empty () && (text.back () == ' ' || text.back () == '\n'
+                                  || text.back () == '\t'))
+            text.pop_back ();
+        text += "…";
+    }
+    return text;
+}
+
+inline void appendUtf8Char (std::string& out, unsigned cp)
+{
+    if (cp < 0x80) out.push_back ((char) cp);
+    else if (cp < 0x800)
+    {
+        out.push_back ((char) (0xC0 | (cp >> 6)));
+        out.push_back ((char) (0x80 | (cp & 0x3F)));
+    }
+    else if (cp < 0x10000)
+    {
+        out.push_back ((char) (0xE0 | (cp >> 12)));
+        out.push_back ((char) (0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back ((char) (0x80 | (cp & 0x3F)));
+    }
+    else
+    {
+        out.push_back ((char) (0xF0 | (cp >> 18)));
+        out.push_back ((char) (0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back ((char) (0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back ((char) (0x80 | (cp & 0x3F)));
+    }
+}
+
+/// XML/HTML 实体解码（&lt; &gt; &amp; &quot; &apos; &#39; &nbsp; 以及十进制/十六进制数字实体）。
+inline std::string unescapeXmlEntities (const std::string& s)
+{
+    std::string out;
+    out.reserve (s.size ());
+    for (size_t i = 0; i < s.size ();)
+    {
+        if (s[i] != '&') { out.push_back (s[i++]); continue; }
+        const size_t semi = s.find (';', i + 1);
+        if (semi == std::string::npos || semi - i > 10) { out.push_back (s[i++]); continue; }
+        const std::string ent = s.substr (i + 1, semi - i - 1);
+        if (ent == "lt") out.push_back ('<');
+        else if (ent == "gt") out.push_back ('>');
+        else if (ent == "amp") out.push_back ('&');
+        else if (ent == "quot") out.push_back ('"');
+        else if (ent == "apos") out.push_back ('\'');
+        else if (ent == "nbsp") out.push_back (' ');
+        else if (!ent.empty () && ent[0] == '#')
+        {
+            unsigned cp = 0;
+            bool ok = false;
+            if (ent.size () > 1 && (ent[1] == 'x' || ent[1] == 'X'))
+            {
+                ok = true;
+                for (size_t k = 2; k < ent.size () && ok; ++k)
+                {
+                    const char h = (char) std::tolower ((unsigned char) ent[k]);
+                    if (h >= '0' && h <= '9') cp = cp * 16 + (unsigned) (h - '0');
+                    else if (h >= 'a' && h <= 'f') cp = cp * 16 + (unsigned) (h - 'a' + 10);
+                    else ok = false;
+                }
+            }
+            else
+            {
+                ok = true;
+                for (size_t k = 1; k < ent.size () && ok; ++k)
+                {
+                    const char d = ent[k];
+                    if (d >= '0' && d <= '9') cp = cp * 10 + (unsigned) (d - '0');
+                    else ok = false;
+                }
+            }
+            if (ok && cp > 0 && cp <= 0x10FFFF) appendUtf8Char (out, cp);
+            else out.append (s, i, semi - i + 1);
+        }
+        else
+        {
+            out.append (s, i, semi - i + 1);
+            i = semi + 1;
+            continue;
+        }
+        i = semi + 1;
+    }
+    return out;
+}
+
+/// GitHub releases.atom 的 <content type="html"> 是转义后的 HTML；把它转成
+/// 与 releaseNotesPlain() 同一套约定的轻量 Markdown（h1-6 → "## "、li → "- "、
+/// br/p/div/li 收尾换行、其余标签去掉），再交给 releaseNotesPlain() 统一整理。
+inline std::string htmlToLightMarkdown (const std::string& html)
+{
+    std::string out;
+    out.reserve (html.size ());
+    for (size_t i = 0; i < html.size ();)
+    {
+        if (html[i] == '<')
+        {
+            const size_t gt = html.find ('>', i + 1);
+            if (gt == std::string::npos) break;
+            const bool closing = (i + 1 < gt && html[i + 1] == '/');
+            std::string tag;
+            for (size_t k = i + 1; k < gt; ++k)
+            {
+                const char c = html[k];
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/') break;
+                tag.push_back ((char) std::tolower ((unsigned char) c));
+            }
+            if (tag == "br")
+                out.push_back ('\n');
+            else if (tag.size () == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6')
+            {
+                if (closing) out.push_back ('\n');
+                else
+                {
+                    if (!out.empty () && out.back () != '\n') out.push_back ('\n');
+                    out += "## ";
+                }
+            }
+            else if (tag == "li")
+            {
+                if (!out.empty () && out.back () != '\n') out.push_back ('\n');
+                if (!closing) out += "- ";
+            }
+            else if (tag == "p" || tag == "div" || tag == "ul" || tag == "ol"
+                     || tag == "blockquote" || tag == "tr")
+            {
+                if (closing) out.push_back ('\n');
+                else if (!out.empty () && out.back () != '\n') out.push_back ('\n');
+            }
+            i = gt + 1;
+            continue;
+        }
+        out.push_back (html[i++]);
+    }
+    return out;
+}
+
+/// 从 releases.atom（GitHub 的 Release 订阅源）中取指定 tag 的更新说明（轻量 Markdown）。
+/// 用途：API 被限流/不可达时（走重定向兜底拿到 tag）补回更新日志 —— atom 与
+/// github.com 同域、不吃 API 配额。找不到该 tag 或格式异常时返回空串。
+inline std::string extractAtomReleaseNotes (const std::string& atomXml, const std::string& tag)
+{
+    if (atomXml.empty () || tag.empty ()) return std::string ();
+
+    const std::string suffix = "/" + tag;
+    size_t pos = 0;
+    while (true)
+    {
+        const size_t a = atomXml.find ("<entry", pos);
+        if (a == std::string::npos) break;
+        const size_t b = atomXml.find ("</entry>", a);
+        if (b == std::string::npos) break;
+        const std::string entry = atomXml.substr (a, b - a);
+        pos = b + 8;
+
+        // 用 <id>（…/releases/tag/v1.2.9 或 …/Repository/…/v1.2.9）匹配 tag；
+        // <title> 是「v1.2.9 — 摘要」，不适合精确比对。
+        const size_t ia = entry.find ("<id>");
+        const size_t ib = entry.find ("</id>");
+        if (ia == std::string::npos || ib == std::string::npos || ib <= ia) continue;
+        const std::string id = entry.substr (ia + 4, ib - ia - 4);
+        if (id.size () <= suffix.size ()
+            || id.compare (id.size () - suffix.size (), suffix.size (), suffix) != 0)
+            continue;
+
+        size_t ca = entry.find ("<content");
+        if (ca == std::string::npos) return std::string ();
+        ca = entry.find ('>', ca);
+        if (ca == std::string::npos) return std::string ();
+        const size_t cb = entry.find ("</content>", ca + 1);
+        if (cb == std::string::npos) return std::string ();
+        std::string raw = entry.substr (ca + 1, cb - ca - 1);
+
+        const size_t cd = raw.find ("<![CDATA[");
+        if (cd != std::string::npos)
+        {
+            const size_t ce = raw.find ("]]>", cd + 9);
+            raw = (ce == std::string::npos) ? raw.substr (cd + 9)
+                                            : raw.substr (cd + 9, ce - cd - 9);
+        }
+        else
+        {
+            raw = unescapeXmlEntities (raw);
+        }
+        return htmlToLightMarkdown (raw);
+    }
+    return std::string ();
 }
 
 /// 没有 API 结果时（限流 / 被墙），按 tag 直接拼出下载地址。

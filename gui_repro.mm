@@ -668,7 +668,11 @@ int main (int argc, char** argv)
         backend.setGridBeatsPerBar (4);
         backend.setGridBeatDenominator (4);
         if (!drawOffscreen (wave)) { std::printf ("[复现] ✗ 离屏渲染失败\n"); rc = 11; }
-        else step ("绘制网格（默认 120 BPM，4/4）");
+        else
+        {
+            step ("绘制网格（默认 120 BPM，4/4）");
+            saveViewPNG (wave, "/tmp/grid_wave.png");   // 目检：拍号方块里的拍号 + 速度读数
+        }
 
         // ---- 网格绘制：宿主给了速度/拍号/谱面位置 ----
         backend.fakeTimeline = true;
@@ -685,7 +689,11 @@ int main (int argc, char** argv)
         backend.setGridBeatsPerBar (12);
         backend.setGridBeatDenominator (8);
         if (!drawOffscreen (wave)) { std::printf ("[复现] ✗ 负偏移渲染失败\n"); rc = 13; }
-        else step ("绘制网格（偏移 -2 秒 / 12/8 拍号）");
+        else
+        {
+            step ("绘制网格（偏移 -2 秒 / 12/8 拍号）");
+            saveViewPNG (wave, "/tmp/grid_wave_neg.png");   // 目检：负区里的第 1 小节 / 拍号方块
+        }
 
         // ---- 缩放 / 平移 ----
         SEL selZoomBy = NSSelectorFromString (@"zoomBy:aroundX:");
@@ -1169,6 +1177,38 @@ int main (int argc, char** argv)
                 step ("拍号条按小节摆出方块（无变化）");
             }
 
+            // 悬停说明：方块上要明说「点击可设置拍号与速度」（让用户点之前就知道能调 BPM）
+            {
+                const int nNow = (int) ((int (*) (id, SEL)) objc_msgSend) (wave, selCount);
+                const CGFloat bx = (nNow > 0)
+                                 ? ((CGFloat (*) (id, SEL, int)) objc_msgSend) (wave, selMidX, 0)
+                                 : -1.0;
+                SEL selTip = NSSelectorFromString (@"view:stringForToolTip:point:userData:");
+                NSString* tipBox = (bx > 0.0)
+                    ? ((NSString* (*) (id, SEL, NSView*, NSToolTipTag, NSPoint, void*)) objc_msgSend)
+                          (wave, selTip, wave, (NSToolTipTag) 0, NSMakePoint (bx, 10.0), nullptr)
+                    : nil;
+                NSString* tipWave =
+                    ((NSString* (*) (id, SEL, NSView*, NSToolTipTag, NSPoint, void*)) objc_msgSend)
+                        (wave, selTip, wave, (NSToolTipTag) 0, NSMakePoint (bx, 60.0), nullptr);
+                if (!tipBox || [tipBox rangeOfString:@"设置拍号与速度"].location == NSNotFound
+                    || [tipBox rangeOfString:@"♩="].location == NSNotFound)
+                {
+                    std::printf ("[复现] ✗ 悬停拍号方块没有说明可调拍号与速度（得到: %s）\n",
+                                 tipBox ? [tipBox UTF8String] : "(nil)");
+                    rc = 60;
+                }
+                else if (!tipWave || [tipWave rangeOfString:@"滚轮左右平移"].location == NSNotFound)
+                {
+                    std::printf ("[复现] ✗ 波形区非方块处悬停提示丢失\n");
+                    rc = 60;
+                }
+                else
+                {
+                    step ("悬停拍号方块提示「设置拍号与速度」；其他区域保留原操作提示");
+                }
+            }
+
             backend.setTimeSigChange (3, 3, 4);    // 第 3 小节起转 3/4
 
             auto midXOfBar = [&] (int bar) -> CGFloat
@@ -1431,15 +1471,15 @@ int main (int argc, char** argv)
         }
         else
         {
-            SEL selShow = NSSelectorFromString (@"showTitle:lines:actions:primary:canDismiss:progress:");
+            SEL selShow = NSSelectorFromString (@"showTitle:lines:actions:primary:canDismiss:progress:notes:");
             SEL selMid  = NSSelectorFromString (@"buttonMidPointForAction:");
             SEL selRect = NSSelectorFromString (@"buttonRectForAction:");
             SEL selCard = NSSelectorFromString (@"cardRect");
 
             auto show = [&](NSString* title, NSArray* lines, NSArray* acts,
-                            int primary, BOOL dism, double prog) {
-                ((void (*) (id, SEL, NSString*, NSArray*, NSArray*, int, BOOL, double)) objc_msgSend)
-                    (up, selShow, title, lines, acts, primary, dism, prog);
+                            int primary, BOOL dism, double prog, NSString* notes = nil) {
+                ((void (*) (id, SEL, NSString*, NSArray*, NSArray*, int, BOOL, double, NSString*)) objc_msgSend)
+                    (up, selShow, title, lines, acts, primary, dism, prog, notes);
             };
             auto midOf = [&](int a) -> NSPoint {
                 return ((NSPoint (*) (id, SEL, int)) objc_msgSend) (up, selMid, a);
@@ -1472,7 +1512,7 @@ int main (int argc, char** argv)
                 step ("更新弹层默认隐藏（静默检查只亮红点，不自动弹面板）");
             }
 
-            // ---- 状态 A：发现新版本 ----
+            // ---- 状态 A：发现新版本（带更新内容；API 正常时真实界面就是这个样子）----
             NSArray* actsAvail = @[ @4, @3, @2 ];
             show (@"发现新版本 v1.2.10",
                   @[ @"当前版本  v1.2.9",
@@ -1480,6 +1520,14 @@ int main (int argc, char** argv)
                      @"点击「下载并更新」后自动下载并安装，失败会恢复原版本。",
                      @"安装完成后重启 MuseScore 生效。" ],
                   actsAvail, 2, YES, -1.0);
+            const NSRect cardNoNotes = cardOf ();
+            NSString* sampleNotes = @"本次更新\n\n• 中途可改 BPM（点拍号方块里的速度）\n• 负偏移时视野可看到第 1 小节\n• 顶部新增检测更新";
+            show (@"发现新版本 v1.2.10",
+                  @[ @"当前版本  v1.2.9",
+                     @"最新版本  v1.2.10（466 KB）",
+                     @"点击「下载并更新」后自动下载并安装，失败会恢复原版本。",
+                     @"安装完成后重启 MuseScore 生效。" ],
+                  actsAvail, 2, YES, -1.0, sampleNotes);
             saveViewPNG (up, "/tmp/update_available.png");
             const NSRect card = cardOf ();
 
@@ -1511,6 +1559,19 @@ int main (int argc, char** argv)
             else
             {
                 step ("「发现新版本」：下载并更新 / 打开发布页 / 复制链接 三个按钮都在卡片内");
+            }
+
+            // 更新内容区块：有正文的卡片应比没正文时明显更高，且整体不超出面板
+            if (!(card.size.height >= cardNoNotes.size.height + 40.0)
+                || !NSContainsRect (bounds, card))
+            {
+                std::printf ("[复现] ✗ 更新内容区块没有撑开卡片 / 卡片超出面板（无正文 %.0f → 有正文 %.0f）\n",
+                             cardNoNotes.size.height, card.size.height);
+                rc = 59;
+            }
+            else
+            {
+                step ("「发现新版本」：更新内容区块随正文展开，卡片仍在面板内");
             }
 
             clickAt (NSMakePoint (4.0, 4.0), 1);    // 点弹层外 → 关闭

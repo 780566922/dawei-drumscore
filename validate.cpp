@@ -342,15 +342,34 @@ int main (int argc, char** argv)
 
         const std::string js =
             "{\"tag_name\":\"v1.2.9\",\"html_url\":\"https://example/r/tag/v1.2.9\","
+            "\"body\":\"## 本次更新\\n\\n- 修了 **A** 问题\\n\\n## 安装\\n- 不应显示\","
             "\"assets\":[{\"name\":\"DaweiDrumScore-1.2.9-Windows-Setup.exe\","
             "\"browser_download_url\":\"https://github.com/x/releases/download/v1.2.9/a.exe\","
             "\"size\":2658312,\"digest\":\"sha256:abcd\"}]}";
         Release r;
-        check ("update：解析 releases/latest JSON（tag / 版本 / 资产 / digest）",
+        check ("update：解析 releases/latest JSON（tag / 版本 / 资产 / digest / 更新正文）",
                parseLatestRelease (js, r) && r.tag == "v1.2.9" && r.version == "1.2.9"
                    && r.assets.size () == 1 && r.assets[0].size == 2658312
                    && r.assets[0].sha256 == "abcd"
-                   && r.htmlUrl == "https://example/r/tag/v1.2.9");
+                   && r.htmlUrl == "https://example/r/tag/v1.2.9"
+                   && r.notes.find ("## 本次更新") == 0);
+        check ("update：更新正文整理为纯文本（去 Markdown、截掉安装分节）",
+               releaseNotesPlain (r.notes) == "本次更新\n\n• 修了 A 问题");
+        check ("update：更新正文超长时按 UTF-8 字符边界截断并加省略号",
+               releaseNotesPlain ("一二三四五六七八九十", 9) == "一二三…");
+        {
+            const std::string atom =
+                "<feed><entry><id>tag:github.com,2008:Repository/1/v1.2.8</id>"
+                "<content type=\"html\">&lt;h2&gt;旧版&lt;/h2&gt;</content></entry>"
+                "<entry><id>tag:github.com,2008:Repository/1/v1.2.9</id>"
+                "<content type=\"html\">&lt;h2&gt;本次更新&lt;/h2&gt;&lt;ul&gt;"
+                "&lt;li&gt;修 &lt;strong&gt;A&lt;/strong&gt; 问题&lt;/li&gt;&lt;/ul&gt;"
+                "&lt;h2&gt;安装&lt;/h2&gt;&lt;p&gt;不应显示&lt;/p&gt;</content>"
+                "</entry></feed>";
+            check ("update：API 限流时从 releases.atom 摘出对应 tag 的更新说明",
+                   releaseNotesPlain (extractAtomReleaseNotes (atom, "v1.2.9"))
+                       == "本次更新\n• 修 A 问题");
+        }
         Asset a;
         check ("update：按平台选资产（Windows）",
                pickUpdateAsset (r.assets, r.tag, kWindows, a) && a.name.find ("Windows") != std::string::npos);
