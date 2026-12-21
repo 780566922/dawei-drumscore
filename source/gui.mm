@@ -1944,6 +1944,8 @@ struct UpPopupState
     NSRect progressRect = NSZeroRect;
     NSRect dividerRect = NSZeroRect;
     NSRect notesRect = NSZeroRect;
+    CGFloat notesContentH = 0.0;   ///< 更新内容完整高度（> notesRect 高度即可滚动）
+    CGFloat notesScroll = 0.0;     ///< 更新内容当前滚动偏移（0 = 顶部）
     std::vector<UpBtn> btns;
     std::vector<NSRect> lineRects;
     double progress = -1.0;   ///< <0 = 不显示进度条
@@ -1984,11 +1986,11 @@ static NSDictionary* upDimAttrs ()
               NSForegroundColorAttributeName :
                   [NSColor colorWithCalibratedWhite:0.60 alpha:1.0] };
 }
-// 更新内容正文：比状态行略小、比说明文字略亮；超出高度时末行省略号截断
+// 更新内容正文：比状态行略小、比说明文字略亮；整段按宽度折行，超出可视高度由滚轮滚动查看
 static NSDictionary* upNotesAttrs ()
 {
     NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
-    ps.lineBreakMode = NSLineBreakByTruncatingTail;
+    ps.lineBreakMode = NSLineBreakByWordWrapping;
     ps.lineSpacing = 2.0;
     return @{ NSFontAttributeName : [NSFont systemFontOfSize:10.5],
               NSForegroundColorAttributeName :
@@ -2019,6 +2021,9 @@ static const CGFloat kUpPadX = 18.0;
 - (void)hidePopup;
 - (BOOL)isVisible;
 - (void)updateProgress:(double)p;
+- (void)scrollNotesBy:(CGFloat)delta;     ///< 滚动更新内容（正 = 往下看）
+- (CGFloat)notesScrollOffset;            ///< 只读自测用：当前滚动偏移
+- (BOOL)notesScrollable;                 ///< 只读自测用：更新内容是否超出可视高度
 - (NSPoint)buttonMidPointForAction:(int)action;
 // 只读自测访问器（复现程序用：断言按钮存在、不重叠、都在卡片内）
 - (NSRect)buttonRectForAction:(int)action;
@@ -2077,15 +2082,29 @@ static const CGFloat kUpPadX = 18.0;
     if (!_ps->lines.empty ()) textH -= (_ps->lines.size () <= 2) ? 6.0 : 3.0;
 
     // ---- 更新内容（Release 正文整理成的纯文本；空则整段不显示）----
+    // 可视高度封顶（约 9 行），内容更长时右侧出现滚动条，可用滚轮上下查看。
     const bool hasNotes = !_ps->notes.empty ();
     CGFloat notesH = 0.0;
+    CGFloat notesContentH = 0.0;
+    bool    notesScrollable = false;
+    const CGFloat kMaxNotesH = 150.0;
     if (hasNotes)
     {
         NSString* n = [NSString stringWithUTF8String:_ps->notes.c_str ()];
         if (!n) n = @"";
-        const NSRect nr = [n boundingRectWithSize:NSMakeSize (textW, 600.0) options:wopts
-                                       attributes:upNotesAttrs ()];
-        notesH = std::min<CGFloat> (std::ceil (nr.size.height), 110.0);   // 最多约 6 行，剩余省略
+        NSRect nr = [n boundingRectWithSize:NSMakeSize (textW, 6000.0) options:wopts
+                                   attributes:upNotesAttrs ()];
+        notesContentH = std::ceil (nr.size.height);
+        notesH = std::min<CGFloat> (notesContentH, kMaxNotesH);
+        if (notesContentH > kMaxNotesH + 0.5)
+        {
+            notesScrollable = true;
+            // 右侧给滚动条留 10pt，按窄一点重算折行高度
+            nr = [n boundingRectWithSize:NSMakeSize (textW - 10.0, 6000.0) options:wopts
+                                attributes:upNotesAttrs ()];
+            notesContentH = std::ceil (nr.size.height);
+            notesH = std::min<CGFloat> (notesContentH, kMaxNotesH);
+        }
     }
 
     // ---- 按钮 ----
@@ -2151,8 +2170,17 @@ static const CGFloat kUpPadX = 18.0;
         y += 6.0;
         _ps->dividerRect = NSMakeRect (_ps->box.origin.x + kUpPadX, y, textW, 1.0);
         y += 8.0;
-        _ps->notesRect = NSMakeRect (_ps->box.origin.x + kUpPadX, y, textW, notesH);
+        _ps->notesRect = NSMakeRect (_ps->box.origin.x + kUpPadX, y,
+                                     notesScrollable ? (textW - 10.0) : textW, notesH);
+        _ps->notesContentH = notesContentH;
+        const CGFloat maxScroll = std::max<CGFloat> (0.0, notesContentH - notesH);
+        _ps->notesScroll = std::max<CGFloat> (0.0, std::min (maxScroll, _ps->notesScroll));
         y += notesH;
+    }
+    else
+    {
+        _ps->notesContentH = 0.0;
+        _ps->notesScroll = 0.0;
     }
 
     // ---- 进度条 ----
@@ -2201,6 +2229,7 @@ static const CGFloat kUpPadX = 18.0;
     for (NSString* l in lines)
         if (l) _ps->lines.push_back ([l UTF8String]);
     _ps->notes = notes ? [notes UTF8String] : "";
+    _ps->notesScroll = 0.0;
     _ps->actionIds.clear ();
     for (NSNumber* a in actions)
         _ps->actionIds.push_back ([a intValue]);
@@ -2271,7 +2300,34 @@ static const CGFloat kUpPadX = 18.0;
     [_delegate updatePopupAction:0];
 }
 
-- (void)scrollWheel:(NSEvent*)e { (void) e; }
+- (void)scrollWheel:(NSEvent*)e
+{
+    // 更新内容超出可视高度时，滚轮 / 触控板双指上下滑动查看其余部分
+    const CGFloat viewH = _ps->notesRect.size.height;
+    const CGFloat maxScroll = std::max<CGFloat> (0.0, _ps->notesContentH - viewH);
+    if (maxScroll <= 0.0) return;
+    const CGFloat d = [e hasPreciseScrollingDeltas] ? -(CGFloat) e.scrollingDeltaY
+                                                    : -(CGFloat) e.scrollingDeltaY * 24.0;
+    [self scrollNotesBy:d];
+}
+
+- (void)scrollNotesBy:(CGFloat)delta
+{
+    const CGFloat viewH = _ps->notesRect.size.height;
+    const CGFloat maxScroll = std::max<CGFloat> (0.0, _ps->notesContentH - viewH);
+    if (maxScroll <= 0.0) return;
+    const CGFloat next = std::max<CGFloat> (0.0, std::min (maxScroll, _ps->notesScroll + delta));
+    if (next == _ps->notesScroll) return;
+    _ps->notesScroll = next;
+    [self setNeedsDisplay:YES];
+}
+
+- (CGFloat)notesScrollOffset { return _ps->notesScroll; }
+
+- (BOOL)notesScrollable
+{
+    return _ps->notesContentH > _ps->notesRect.size.height + 0.5;
+}
 
 - (void)drawRect:(NSRect)dirty
 {
@@ -2326,15 +2382,56 @@ static const CGFloat kUpPadX = 18.0;
         [s drawWithRect:_ps->lineRects[i] options:wopts attributes:a];
     }
 
-    // ---- 更新内容（分隔线 + 正文）----
+    // ---- 更新内容（分隔线 + 可滚动正文）----
     if (!_ps->notes.empty () && _ps->notesRect.size.height > 0.0)
     {
         [[NSColor colorWithCalibratedWhite:0.28 alpha:1.0] setFill];
         NSRectFill (_ps->dividerRect);
+
+        const CGFloat maxScroll = std::max<CGFloat> (0.0, _ps->notesContentH - _ps->notesRect.size.height);
+        if (maxScroll > 0.0)
+        {
+            // 分隔线右侧一行小字：告诉用户这里可以滚（否则不知道下面还有内容）
+            NSDictionary* ha = @{ NSFontAttributeName : [NSFont systemFontOfSize:9.5],
+                                  NSForegroundColorAttributeName :
+                                      [NSColor colorWithCalibratedWhite:0.50 alpha:1.0] };
+            NSString* hint = @"滚轮查看全部";
+            const NSSize hs = [hint sizeWithAttributes:ha];
+            [hint drawAtPoint:NSMakePoint (NSMaxX (_ps->dividerRect) - hs.width,
+                                           NSMinY (_ps->dividerRect) - hs.height - 1.0)
+                withAttributes:ha];
+        }
+
         NSString* n = [NSString stringWithUTF8String:_ps->notes.c_str ()];
         if (n)
-            [n drawWithRect:_ps->notesRect options:NSStringDrawingUsesLineFragmentOrigin
+        {
+            NSGraphicsContext* gc = [NSGraphicsContext currentContext];
+            [gc saveGraphicsState];
+            NSRectClip (_ps->notesRect);
+            NSRect dr = _ps->notesRect;
+            dr.origin.y   -= _ps->notesScroll;
+            dr.size.height = _ps->notesContentH;
+            [n drawWithRect:dr options:NSStringDrawingUsesLineFragmentOrigin
                  attributes:upNotesAttrs ()];
+            [gc restoreGraphicsState];
+        }
+
+        if (maxScroll > 0.0)
+        {
+            // 细滚动条：轨道 + 滑块（滑块位置反映当前滚动偏移）
+            const CGFloat trackW = 3.0;
+            const CGFloat trackX = NSMaxX (_ps->notesRect) + 7.0;
+            const CGFloat trackY = _ps->notesRect.origin.y;
+            const CGFloat trackH = _ps->notesRect.size.height;
+            const CGFloat thumbH = std::max<CGFloat> (18.0, trackH * trackH / _ps->notesContentH);
+            const CGFloat thumbY = trackY + (_ps->notesScroll / maxScroll) * (trackH - thumbH);
+            [[NSColor colorWithCalibratedWhite:1.0 alpha:0.12] setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect (trackX, trackY, trackW, trackH)
+                                             xRadius:1.5 yRadius:1.5] fill];
+            [[NSColor colorWithCalibratedWhite:0.62 alpha:0.85] setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect (trackX, thumbY, trackW, thumbH)
+                                             xRadius:1.5 yRadius:1.5] fill];
+        }
     }
 
     // ---- 进度条 ----

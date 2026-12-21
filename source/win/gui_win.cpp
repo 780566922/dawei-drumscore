@@ -440,6 +440,8 @@ public:
     DWORD m_createTick = 0;
     std::string m_upVersion, m_upDetail, m_upAssetUrl, m_upAssetName, m_upSha, m_upHtmlUrl;
     std::string m_upTag;
+    std::wstring m_upNotes;         ///< 更新内容（Release 正文整理后的纯文本；空 = 不显示该区块）
+    RECT m_upNotesRect = { 0, 0, 0, 0 };
     long long m_upSize = 0;
     double m_upProgress = 0.0;
     RECT m_upPopupBox = { 0, 0, 0, 0 };
@@ -707,15 +709,16 @@ void WinView::createFonts ()
     if (!m_fontSmall) m_fontSmall = m_font;
     if (!m_fontBold)  m_fontBold = m_font;
 
-    // 拍号条方块的宽度：按最宽的拍号文字（"12/16"）【实测】量出来。
+    // 拍号条方块的宽度：按最宽的内容【实测】量出来 —— 拍号（"12/16"）之后还跟着
+    // 速度读数「♩=120」（与 mac 端一致：不点开也能看出这个方块管速度）。
     // 绘制与点击命中必须用同一个宽度，写死一个数字迟早会对不上（字体/DPI 都会变）。
     m_tsBoxW = 0;
     if (HDC dc = ::CreateCompatibleDC (nullptr))
     {
         HGDIOBJ old = ::SelectObject (dc, m_fontSmall);
         SIZE sz = {};
-        if (::GetTextExtentPoint32W (dc, L"12/16", 5, &sz))
-            m_tsBoxW = std::max (px (26), static_cast<int> (sz.cx) + px (10));
+        if (::GetTextExtentPoint32W (dc, L"12/16 ♩=400", 11, &sz))
+            m_tsBoxW = std::max (px (26), static_cast<int> (sz.cx) + px (16));   // 10 间距 + 6 给右上角圆点
         ::SelectObject (dc, old);
         ::DeleteDC (dc);
     }
@@ -1636,12 +1639,23 @@ void WinView::drawTimeSigStrip (HDC dc, const std::vector<TsStripBox>& boxes)
         ::FillRect (dc, &b.rc, br);
         ::DeleteObject (br);
 
-        ::SetTextColor (dc, b.changed ? RGB (26, 26, 26) : RGB (230, 230, 230));
+        // 方块内容：「N/M」+ 弱一档颜色的「♩=BPM」（与 mac 端一致：不点开也能看出管速度）
         wchar_t label[32];
         std::swprintf (label, 32, L"%d/%d", b.beats, b.denom);
-        RECT tr = b.rc;
-        ::DrawTextW (dc, label, -1, &tr,
-                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        wchar_t tempo[32];
+        std::swprintf (tempo, 32, L"♩=%d", (int) (b.bpm + 0.5));
+        SIZE s1 = {}, s2 = {};
+        ::GetTextExtentPoint32W (dc, label, (int) std::wcslen (label), &s1);
+        ::GetTextExtentPoint32W (dc, tempo, (int) std::wcslen (tempo), &s2);
+        const int gap  = px (4);
+        const int total = static_cast<int> (s1.cx) + gap + static_cast<int> (s2.cx);
+        const int tx   = (b.rc.left + b.rc.right - total) / 2;
+        const int midY = (b.rc.top + b.rc.bottom) / 2;
+        ::SetTextColor (dc, b.changed ? RGB (26, 26, 26) : RGB (230, 230, 230));
+        ::TextOutW (dc, tx, midY - static_cast<int> (s1.cy) / 2, label, (int) std::wcslen (label));
+        ::SetTextColor (dc, b.changed ? RGB (56, 56, 56) : RGB (173, 173, 173));
+        ::TextOutW (dc, tx + static_cast<int> (s1.cx) + gap, midY - static_cast<int> (s2.cy) / 2,
+                    tempo, (int) std::wcslen (tempo));
 
         // BPM 变化点：方块右上角一个小圆点（独立于拍号变化的整块橙色）
         if (b.bpmChanged)
@@ -2166,6 +2180,73 @@ bool winHttpGet (const std::string& url, std::string& out)
     return ok;
 }
 
+// 发一次请求但不自动跟随重定向，拿 3xx 的 Location 头。
+bool winHttpRedirectLocation (const std::string& url, std::string& locOut, int& statusOut)
+{
+    locOut.clear ();
+    statusOut = 0;
+    HINTERNET ses = nullptr, con = nullptr;
+    HINTERNET req = openWinHttpRequest (url, L"GET", ses, con);
+    if (!req) return false;
+    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    ::WinHttpSetOption (req, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof (policy));
+    bool ok = ::WinHttpSendRequest (req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
+           && ::WinHttpReceiveResponse (req, nullptr);
+    DWORD status = 0, slen = sizeof status;
+    if (ok)
+        ok = ::WinHttpQueryHeaders (req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX);
+    if (ok)
+    {
+        statusOut = static_cast<int> (status);
+        if (status >= 300 && status < 400)
+        {
+            wchar_t loc[2048] = {0};
+            DWORD lsz = sizeof loc;
+            if (::WinHttpQueryHeaders (req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                                       loc, &lsz, WINHTTP_NO_HEADER_INDEX))
+                locOut = narrowUtf8 (loc);
+        }
+    }
+    ::WinHttpCloseHandle (req);
+    ::WinHttpCloseHandle (con);
+    ::WinHttpCloseHandle (ses);
+    return ok;
+}
+
+// 跟随重定向（最多 6 跳）拿到最终 URL。用于 API 不可用时从
+// releases/latest → releases/tag/vX.Y.Z 里读出最新版本号。
+bool winHttpFollowRedirect (const std::string& url, std::string& finalUrl)
+{
+    std::string cur = url;
+    for (int hop = 0; hop < 6; ++hop)
+    {
+        std::string loc;
+        int status = 0;
+        if (!winHttpRedirectLocation (cur, loc, status)) return false;
+        if (status >= 300 && status < 400 && !loc.empty ())
+        {
+            if (loc.compare (0, 8, "https://") == 0)
+                cur = loc;
+            else if (loc.compare (0, 7, "http://") == 0)
+                cur = "https://" + loc.substr (7);
+            else
+            {
+                const size_t p = cur.find ("://");
+                const size_t slash = (p == std::string::npos) ? std::string::npos
+                                                               : cur.find ('/', p + 3);
+                const std::string base = (slash == std::string::npos) ? cur : cur.substr (0, slash);
+                cur = base + (loc[0] == '/' ? "" : "/") + loc;
+            }
+            continue;
+        }
+        if (status >= 200 && status < 300) { finalUrl = cur; return true; }
+        return false;
+    }
+    return false;
+}
+
 // 下载到文件；进度用 PostMessage(hwnd, WM_APP_UPDATE, 100+pct, 0) 回报。
 bool winHttpDownload (const std::string& url, const std::wstring& dest, HWND hwnd)
 {
@@ -2322,15 +2403,28 @@ void WinView::layoutUpdatePopup ()
     int contentW = px (320);
     for (const std::wstring& l : lines)
         contentW = std::max (contentW, (int) l.size () * px (13) + px (8));
-    const int nBtn = (int) actions.size ();
+    // 更新内容（发现新版本时展示；取自 Release 正文，API 或 atom 两路都整理成同一段纯文本）
+    const bool  hasNotes = (m_upState == kUpAvailable) && !m_upNotes.empty ();
+    const int   notesH   = hasNotes ? px (92) : 0;
+    const int   nBtn = (int) actions.size ();
     if (nBtn > 0)
         contentW = std::max (contentW, nBtn * btnW + (nBtn - 1) * gap);
     const int boxW = contentW + padX * 2;
-    const int boxH = titleH + (int) lines.size () * lineH + (nBtn > 0 ? px (28) + btnH : 0) + px (16);
+    const int boxH = titleH + (int) lines.size () * lineH
+                   + (hasNotes ? px (14) + notesH : 0)
+                   + (nBtn > 0 ? px (28) + btnH : 0) + px (16);
 
     const int boxX = std::max (0, static_cast<int> ((client.right  - boxW) / 2));
     const int boxY = std::max (0, static_cast<int> ((client.bottom - boxH) / 2));
     m_upPopupBox = { boxX, boxY, boxX + boxW, boxY + boxH };
+
+    m_upNotesRect = { 0, 0, 0, 0 };
+    if (hasNotes)
+    {
+        const LONG ny = static_cast<LONG> (boxY + titleH + (int) lines.size () * lineH + px (7));
+        m_upNotesRect = { static_cast<LONG> (boxX + padX), ny,
+                          static_cast<LONG> (boxX + padX + contentW), ny + notesH };
+    }
 
     if (nBtn > 0)
     {
@@ -2398,6 +2492,21 @@ void WinView::paintUpdatePopup (HDC dc)
     {
         ::TextOutW (dc, m_upPopupBox.left + px (16), y, l.c_str (), (int) l.size ());
         y += px (20);
+    }
+
+    // ---- 更新内容（细分隔线 + 正文，自动折行；放不下就省略末行）----
+    if (m_upNotesRect.bottom > m_upNotesRect.top && !m_upNotes.empty ())
+    {
+        RECT ln = { m_upNotesRect.left, m_upNotesRect.top - px (4),
+                    m_upNotesRect.right, m_upNotesRect.top - px (4) + 1 };
+        HBRUSH lb = ::CreateSolidBrush (RGB (72, 72, 78));
+        ::FillRect (dc, &ln, lb);
+        ::DeleteObject (lb);
+        ::SelectObject (dc, m_fontSmall);
+        ::SetTextColor (dc, RGB (190, 190, 190));
+        RECT nr = m_upNotesRect;
+        ::DrawTextW (dc, m_upNotes.c_str (), (int) m_upNotes.size (), &nr,
+                     DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL | DT_END_ELLIPSIS);
     }
 
     for (const UpPopupBtn& b : m_upPopupBtns)
@@ -2475,21 +2584,52 @@ void WinView::checkUpdateAsync (bool silent)
     HWND hwnd = m_hwnd;
     std::thread ([hwnd] ()
     {
-        std::string body;
-        const bool ok = winHttpGet (ap::update::kLatestApiUrl, body);
         ap::update::Release rel;
-        if (!ok || !ap::update::parseLatestRelease (body, rel))
+        bool have = false;
+
+        std::string body;
+        if (winHttpGet (ap::update::kLatestApiUrl, body)
+            && ap::update::parseLatestRelease (body, rel))
         {
-            // API 不可用（被墙 / 限流）：跟 releases/latest 的重定向读 tag
-            std::string head;
-            const bool ok2 = winHttpGet (std::string (ap::update::kLatestRedirectUrl), head);
-            // 上面的 GET 会拿到整个 releases 页面（重定向后）；用 tag 兜底由调用侧解析：
-            // 简单起见：从重定向后的最终路径取 tag —— WinHTTP 不直接暴露最终 URL，
-            // 这里退而求其次：GET 失败也把失败上报，界面提示可打开发布页。
-            (void) ok2;
-            body.clear ();
+            have = true;
         }
-        ::PostMessageW (hwnd, WM_APP_UPDATE, 1, reinterpret_cast<LPARAM> (new std::string (body)));
+        else
+        {
+            // API 不可用（被墙 / 限流）：跟 releases/latest 重定向从最终地址里读出 tag，
+            // 再用 releases.atom 补更新说明（同一个 github.com 域，不吃 API 配额）。
+            std::string finalUrl;
+            if (winHttpFollowRedirect (std::string (ap::update::kLatestRedirectUrl), finalUrl))
+            {
+                const size_t pos = finalUrl.rfind ("/tag/");
+                if (pos != std::string::npos)
+                {
+                    const std::string tag = finalUrl.substr (pos + 5);
+                    if (!tag.empty ())
+                    {
+                        rel = ap::update::releaseFromTag (tag, ap::update::kWindows);
+                        bool aok = false;
+                        ap::update::Asset a;
+                        a.name = ap::update::expectedAssetName (tag, ap::update::kWindows, aok);
+                        a.url = "https://github.com/" + std::string (ap::update::kRepoSlug)
+                              + "/releases/download/" + tag + "/" + a.name;
+                        rel.assets.push_back (a);
+                        std::string atom;
+                        if (winHttpGet (ap::update::kReleasesAtomUrl, atom))
+                            rel.notes = ap::update::extractAtomReleaseNotes (atom, tag);
+                        have = true;
+                    }
+                }
+            }
+        }
+
+        if (!have)
+        {
+            ::PostMessageW (hwnd, WM_APP_UPDATE, 1, reinterpret_cast<LPARAM> (new std::string ()));
+            return;
+        }
+        // wParam=5：直接把解析/兜底得到的 Release 交给界面线程（不再绕一遍 JSON）
+        ::PostMessageW (hwnd, WM_APP_UPDATE, 5,
+                        reinterpret_cast<LPARAM> (new ap::update::Release (rel)));
     }).detach ();
 }
 
@@ -2573,14 +2713,25 @@ void WinView::startDownloadAsync ()
 
 void WinView::onUpdateMessage (WPARAM wp, LPARAM lp)
 {
-    if (wp == 1)
+    if (wp == 1 || wp == 5)
     {
-        std::string* s = reinterpret_cast<std::string*> (lp);
-        const std::string body = s ? *s : std::string ();
-        delete s;
-        m_upBusy = false;
         ap::update::Release rel;
-        if (!body.empty () && ap::update::parseLatestRelease (body, rel))
+        bool have = false;
+        if (wp == 5)
+        {
+            ap::update::Release* pr = reinterpret_cast<ap::update::Release*> (lp);
+            if (pr) { rel = *pr; have = true; delete pr; }
+        }
+        else
+        {
+            std::string* s = reinterpret_cast<std::string*> (lp);
+            const std::string body = s ? *s : std::string ();
+            delete s;
+            have = !body.empty () && ap::update::parseLatestRelease (body, rel);
+        }
+        m_upBusy = false;
+        m_upNotes.clear ();
+        if (have)
         {
             if (ap::update::isNewerVersion (rel.version, ap::kPluginVersion))
             {
@@ -2588,6 +2739,8 @@ void WinView::onUpdateMessage (WPARAM wp, LPARAM lp)
                 m_upHasNew = true;
                 m_upVersion = rel.version;
                 m_upHtmlUrl = rel.htmlUrl;
+                m_upTag = rel.tag;
+                m_upNotes = widenUtf8 (ap::update::releaseNotesPlain (rel.notes));
                 ap::update::Asset a;
                 if (ap::update::pickUpdateAsset (rel.assets, rel.tag, ap::update::kWindows, a))
                 {

@@ -1574,6 +1574,44 @@ int main (int argc, char** argv)
                 step ("「发现新版本」：更新内容区块随正文展开，卡片仍在面板内");
             }
 
+            // 更新内容超出可视高度 → 可滚动（滚轮/双指），能滚到底也能回到顶部
+            {
+                NSString* longNotes = @"";
+                for (int i = 0; i < 12; ++i)
+                    longNotes = [longNotes stringByAppendingString:
+                        @"• 这是一条较长的更新说明文字，用来把更新内容撑得超过可视高度，验证滚动是否正常。\n"];
+                show (@"发现新版本 v1.2.10",
+                      @[ @"当前版本  v1.2.9",
+                         @"最新版本  v1.2.10（466 KB）" ],
+                      actsAvail, 2, YES, -1.0, longNotes);
+                SEL selScrollable = NSSelectorFromString (@"notesScrollable");
+                SEL selOffset     = NSSelectorFromString (@"notesScrollOffset");
+                SEL selScrollBy   = NSSelectorFromString (@"scrollNotesBy:");
+                const BOOL sc = (BOOL) ((BOOL (*) (id, SEL)) objc_msgSend) (up, selScrollable);
+                const CGFloat off0 = (CGFloat) ((CGFloat (*) (id, SEL)) objc_msgSend) (up, selOffset);
+                ((void (*) (id, SEL, CGFloat)) objc_msgSend) (up, selScrollBy, (CGFloat) 120.0);
+                const CGFloat off1 = (CGFloat) ((CGFloat (*) (id, SEL)) objc_msgSend) (up, selOffset);
+                ((void (*) (id, SEL, CGFloat)) objc_msgSend) (up, selScrollBy, (CGFloat) 100000.0);
+                const CGFloat offMax = (CGFloat) ((CGFloat (*) (id, SEL)) objc_msgSend) (up, selOffset);
+                saveViewPNG (up, "/tmp/update_notes_scrolled.png");
+                ((void (*) (id, SEL, CGFloat)) objc_msgSend) (up, selScrollBy, (CGFloat) -100000.0);
+                const CGFloat offBack = (CGFloat) ((CGFloat (*) (id, SEL)) objc_msgSend) (up, selOffset);
+                const NSRect card2 = cardOf ();
+                if (!sc || !(off1 > off0 + 50.0) || !(offMax > off1) || offBack != 0.0
+                    || !NSContainsRect (bounds, card2))
+                {
+                    std::printf ("[复现] ✗ 更新内容滚动异常（scrollable=%d off0=%.0f off1=%.0f max=%.0f back=%.0f）\n",
+                                 sc ? 1 : 0, (double) off0, (double) off1,
+                                 (double) offMax, (double) offBack);
+                    rc = 61;
+                }
+                else
+                {
+                    step ("更新内容超长时可滚动（可滚到底、可回到顶部），卡片不超出面板");
+                }
+                clickAt (NSMakePoint (4.0, 4.0), 11);
+            }
+
             clickAt (NSMakePoint (4.0, 4.0), 1);    // 点弹层外 → 关闭
             if (![up isHidden])
             {

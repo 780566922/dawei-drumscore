@@ -357,7 +357,7 @@ inline bool parseLatestRelease (const std::string& json, Release& out)
 ///     列表项 "- / * / +" 换成 "• "
 ///   · 连续空行压成一个；超过 maxChars 字节时在 UTF-8 字符边界截断并加「…」
 /// 纯函数、无平台依赖：三端界面与验证器共用同一份。
-inline std::string releaseNotesPlain (const std::string& body, size_t maxChars = 480)
+inline std::string releaseNotesPlain (const std::string& body, size_t maxChars = 2000)
 {
     auto trim = [] (const std::string& x) -> std::string
     {
