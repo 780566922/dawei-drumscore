@@ -22,7 +22,7 @@
 #endif
 
 #define MyAppName      "大伟鼓谱 MuseScore 音频播放器"
-#define MyAppVersion   "1.2.8"
+#define MyAppVersion   "1.3.0"
 #define MyAppPublisher "大伟鼓谱"
 #define MyVst3Folder   "大伟鼓谱MuseScore音频播放器.vst3"
 ; 作者 B 站主页。⭐ 与插件里页脚宣传语的跳转地址必须一致 ——

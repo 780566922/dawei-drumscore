@@ -52,7 +52,7 @@ inline constexpr const char* kBrandHomeUrl = "https://space.bilibili.com/6532047
 
 // 插件版本号（界面「检测更新」显示 / 比较用）。
 // ⚠️ 改版本时与 build.sh / CMakeLists / aplaysdk.cpp / plugin.mm / make_pkg.sh 等一起改。
-inline constexpr const char* kPluginVersion = "1.2.8";
+inline constexpr const char* kPluginVersion = "1.3.0";
 
 //------------------------------------------------------------------------------
 // 拍号变化（按小节覆盖）与共用的小节推进算法
