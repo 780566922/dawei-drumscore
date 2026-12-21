@@ -431,6 +431,13 @@ public:
     void startDownloadAsync ();
     void refreshUpdateButton ();
     void onUpdateMessage (WPARAM wp, LPARAM lp);
+    /// 更新弹层的更新日志滚动（滚轮消息，delta 同 WM_MOUSEWHEEL）。
+    void scrollUpdateNotes (int wheelDelta);
+    /// 输入框还握着焦点时提交 BPM（点面板空白处 / 切浮层时调用）。
+    void commitBpmEditIfFocused ();
+    /// 宿主标题栏 × 被按时先关掉我们的浮层（帮助 / 更新弹层 / 拍号弹层）；
+    /// 返回 true = 本次关闭请求已消费，插件窗口保持打开。
+    bool consumeHostClose ();
     HWND m_updateBtn = nullptr;
     int  m_upState = kUpIdle;
     bool m_upHasNew = false;
@@ -442,6 +449,11 @@ public:
     std::string m_upTag;
     std::wstring m_upNotes;         ///< 更新内容（Release 正文整理后的纯文本；空 = 不显示该区块）
     RECT m_upNotesRect = { 0, 0, 0, 0 };
+    int  m_upNotesContentH = 0;     ///< 更新内容折行后的总高度（px）
+    int  m_upNotesViewH = 0;        ///< 更新内容可视区高度（px），总高超过它就能滚
+    int  m_upNotesScroll = 0;       ///< 当前滚动偏移（px，0 = 顶部）
+    RECT m_upCloseRect = { 0, 0, 0, 0 };   ///< 更新弹层右上角自己的 ×
+    RECT m_upNotesBar = { 0, 0, 0, 0 };    ///< 更新内容滚动条轨道（可见区右侧）
     long long m_upSize = 0;
     double m_upProgress = 0.0;
     RECT m_upPopupBox = { 0, 0, 0, 0 };
@@ -534,6 +546,7 @@ private:
 
     HWND m_hwnd = nullptr;
     HWND m_wave = nullptr;
+    HWND m_rootHost = nullptr;   ///< 宿主顶层窗口（子类化它拦标题栏 ×，见 consumeHostClose）
     // ⚠️ 使用指南【不是】独立窗口，而是主窗口自己画的一层（见 setHelp）。
     //    旧版把它做成最后一个创建的子窗口，指望「创建顺序 = z 序最上」；
     //    用户实测在 MuseScore 里没生效：帮助画在了主界面【下面】，
@@ -637,9 +650,17 @@ private:
 //------------------------------------------------------------------------------
 static LRESULT CALLBACK brandSubclassProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                            UINT_PTR id, DWORD_PTR ref);
+/// BPM 输入框的子类过程：回车直接提交（见实现处）。
+static LRESULT CALLBACK bpmEditSubclassProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                             UINT_PTR id, DWORD_PTR ref);
+/// 宿主顶层窗口的子类过程：标题栏 × 先关我们的浮层，而不是把插件窗口关了（见实现处）。
+static LRESULT CALLBACK hostCloseSubclassProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                               UINT_PTR id, DWORD_PTR ref);
 
 /// SetWindowSubclass 的子类 ID（同一控件可挂多个子类，用 ID 区分；必须唯一且非 0）
-static const UINT_PTR kBrandSubclassId = 1;
+static const UINT_PTR kBrandSubclassId   = 1;
+static const UINT_PTR kBpmEditSubclassId = 2;
+static const UINT_PTR kHostCloseSubclassId = 3;
 
 //------------------------------------------------------------------------------
 // 窗口过程与类注册
@@ -739,7 +760,7 @@ void WinView::deleteFonts ()
 
 void WinView::applyFontsToChildren ()
 {
-    const HWND normal[] = { m_openBtn, m_helpBtn, m_zoomOut, m_zoomIn, m_zoomFit, m_backBtn,
+    const HWND normal[] = { m_openBtn, m_helpBtn, m_updateBtn, m_zoomOut, m_zoomIn, m_zoomFit, m_backBtn,
                             m_gridCheck, m_numCheck, m_bpmEdit, m_bpmUp, m_bpmDown,
                             m_timesig, m_volSlider, m_offsetZero };
     for (HWND c : normal)
@@ -859,6 +880,10 @@ bool WinView::create (HWND parent, int w, int h)
     // 初值留空 = 自动；真实值在 createControls 末尾由 syncControlsFromBackend()
     // 从后端回读（关掉编辑器再打开时后端里还存着用户填的值）。
     m_bpmEdit = mk (L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER | WS_BORDER, IDC_BPM_EDIT);
+    // 回车直接提交 BPM（只靠 EN_KILLFOCUS 时，用户点面板空白处不会失焦 → 输入不生效）
+    if (m_bpmEdit && subclassApi ().ok ())
+        subclassApi ().set (m_bpmEdit, bpmEditSubclassProc, kBpmEditSubclassId,
+                            reinterpret_cast<DWORD_PTR> (this));
     m_bpmUp   = mk (L"BUTTON", L"▲", BS_PUSHBUTTON, IDC_BPM_UP);
     m_bpmDown = mk (L"BUTTON", L"▼", BS_PUSHBUTTON, IDC_BPM_DOWN);
 
@@ -927,6 +952,13 @@ bool WinView::create (HWND parent, int w, int h)
     layoutChildren ();
     ::SetTimer (m_hwnd, IDC_TIMER_UI, 50, nullptr);   // 20Hz
     m_createTick = ::GetTickCount ();
+
+    // 宿主顶层窗口的子类化：看完帮助 / 更新弹层习惯性点标题栏的 × 时，
+    // 直接让它关掉浮层，而不是把整个插件窗口关掉（见 consumeHostClose）。
+    m_rootHost = ::GetAncestor (m_hwnd, GA_ROOT);
+    if (m_rootHost && m_rootHost != m_hwnd && subclassApi ().ok ())
+        subclassApi ().set (m_rootHost, hostCloseSubclassProc, kHostCloseSubclassId,
+                            reinterpret_cast<DWORD_PTR> (this));
     return true;
 }
 
@@ -942,6 +974,18 @@ void WinView::destroy ()
             if (subclassApi ().ok ())
                 subclassApi ().remove (m_brand, brandSubclassProc, kBrandSubclassId);
             m_brand = nullptr;
+        }
+        if (m_bpmEdit)
+        {
+            if (subclassApi ().ok ())
+                subclassApi ().remove (m_bpmEdit, bpmEditSubclassProc, kBpmEditSubclassId);
+            m_bpmEdit = nullptr;
+        }
+        if (m_rootHost)
+        {
+            if (subclassApi ().ok () && ::IsWindow (m_rootHost))
+                subclassApi ().remove (m_rootHost, hostCloseSubclassProc, kHostCloseSubclassId);
+            m_rootHost = nullptr;
         }
         // ⚠️ 先把「窗口 → 本对象」的反向指针断开，再销毁窗口。
         //    否则 DestroyWindow 期间（以及宿主异步投递过来的消息）任何一个
@@ -1427,18 +1471,16 @@ void WinView::setHelp (bool on)
 {
     if (m_helpVisible == on)
         return;
+    // 打开指南时若输入框还握着焦点，先让它失焦提交（否则隐藏窗口会触发
+    // EN_KILLFOCUS 在隐藏之后才提交，顺序拧着），再重画整块面板。
+    if (on)
+        commitBpmEditIfFocused ();
     m_helpVisible = on;
 
     showControls (!on);
 
     if (on && m_hwnd)
-    {
-        // 打开指南时若输入框还握着焦点，先让它失焦提交（否则隐藏窗口会触发
-        // EN_KILLFOCUS 在隐藏之后才提交，顺序拧着），再重画整块面板。
-        if (m_backend && m_bpmEdit && ::GetFocus () == m_bpmEdit)
-            applyBpmFromEdit ();
         ::SetFocus (m_hwnd);
-    }
 
     ::InvalidateRect (m_hwnd, nullptr, TRUE);
 }
@@ -1446,7 +1488,7 @@ void WinView::setHelp (bool on)
 void WinView::showControls (bool show)
 {
     const HWND all[] = {
-        m_wave, m_openBtn, m_helpBtn, m_zoomOut, m_zoomIn, m_zoomFit, m_backBtn,
+        m_wave, m_openBtn, m_helpBtn, m_updateBtn, m_zoomOut, m_zoomIn, m_zoomFit, m_backBtn,
         m_gridCheck, m_numCheck, m_bpmEdit, m_bpmUp, m_bpmDown, m_timesig,
         m_volSlider, m_offsetZero, m_timeLabel, m_offsetLabel, m_srcLabel,
         m_volLabel, m_fileLabel, m_hintLabel, m_statusLamp, m_fmtLabel, m_brand
@@ -1698,6 +1740,7 @@ void WinView::openTimeSigPopup (int bar)
         return;
 
     setHelp (false);                        // 别和指南叠在一起
+    commitBpmEditIfFocused ();
     m_tsPopupVisible = true;
     syncTsPopupFields (bar);
 
@@ -2405,25 +2448,63 @@ void WinView::layoutUpdatePopup ()
         contentW = std::max (contentW, (int) l.size () * px (13) + px (8));
     // 更新内容（发现新版本时展示；取自 Release 正文，API 或 atom 两路都整理成同一段纯文本）
     const bool  hasNotes = (m_upState == kUpAvailable) && !m_upNotes.empty ();
-    const int   notesH   = hasNotes ? px (92) : 0;
+    const UINT  notesFlags = DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX;
+    int         notesTotalH = 0;
+    if (hasNotes)
+    {
+        // 先量出折行后的真实高度：超过可视上限就做成滚动区，
+        // 否则长日志只显示前两行还滚不动（用户实测反馈）。
+        RECT calc = { 0, 0, contentW - px (10), 0 };
+        if (HDC dc = ::GetDC (m_hwnd))
+        {
+            HGDIOBJ old = ::SelectObject (dc, m_fontSmall);
+            ::DrawTextW (dc, m_upNotes.c_str (), (int) m_upNotes.size (), &calc,
+                         notesFlags | DT_CALCRECT);
+            ::SelectObject (dc, old);
+            ::ReleaseDC (m_hwnd, dc);
+        }
+        notesTotalH = std::max (px (18), static_cast<int> (calc.bottom - calc.top));
+    }
+    const int   notesMaxH  = px (132);
+    const int   notesViewH = hasNotes ? std::min (notesTotalH, notesMaxH) : 0;
+    const bool  notesScrolls = hasNotes && notesTotalH > notesViewH;
+    const int   notesHintH = notesScrolls ? px (15) : 0;
+
+    m_upNotesContentH = notesTotalH;
+    m_upNotesViewH = notesViewH;
+    const int maxNotesScroll = std::max (0, notesTotalH - notesViewH);
+    if (m_upNotesScroll > maxNotesScroll) m_upNotesScroll = maxNotesScroll;
+    if (m_upNotesScroll < 0) m_upNotesScroll = 0;
+
     const int   nBtn = (int) actions.size ();
     if (nBtn > 0)
         contentW = std::max (contentW, nBtn * btnW + (nBtn - 1) * gap);
     const int boxW = contentW + padX * 2;
     const int boxH = titleH + (int) lines.size () * lineH
-                   + (hasNotes ? px (14) + notesH : 0)
+                   + (hasNotes ? px (14) + notesViewH + notesHintH : 0)
                    + (nBtn > 0 ? px (28) + btnH : 0) + px (16);
 
     const int boxX = std::max (0, static_cast<int> ((client.right  - boxW) / 2));
     const int boxY = std::max (0, static_cast<int> ((client.bottom - boxH) / 2));
     m_upPopupBox = { boxX, boxY, boxX + boxW, boxY + boxH };
 
+    // 弹层自己的 ×（关闭弹层，不是关插件窗口）
+    m_upCloseRect = { boxX + boxW - px (26), boxY + px (6),
+                      boxX + boxW - px (6), boxY + px (26) };
+
     m_upNotesRect = { 0, 0, 0, 0 };
+    m_upNotesBar  = { 0, 0, 0, 0 };
     if (hasNotes)
     {
         const LONG ny = static_cast<LONG> (boxY + titleH + (int) lines.size () * lineH + px (7));
         m_upNotesRect = { static_cast<LONG> (boxX + padX), ny,
-                          static_cast<LONG> (boxX + padX + contentW), ny + notesH };
+                          static_cast<LONG> (boxX + padX + contentW - px (10)), ny + notesViewH };
+        if (notesScrolls)
+        {
+            const int bw = std::max (2, px (3));
+            m_upNotesBar = { static_cast<LONG> (boxX + padX + contentW) - bw, ny,
+                             static_cast<LONG> (boxX + padX + contentW), ny + notesViewH };
+        }
     }
 
     if (nBtn > 0)
@@ -2485,6 +2566,12 @@ void WinView::paintUpdatePopup (HDC dc)
     ::SetTextColor (dc, RGB (250, 184, 77));
     ::TextOutW (dc, m_upPopupBox.left + px (16), m_upPopupBox.top + px (8),
                 title.c_str (), (int) title.size ());
+    // 弹层右上角自己的 ×（关弹层不关插件；宿主标题栏的 × 也先关弹层，见 consumeHostClose）
+    {
+        ::SetTextColor (dc, RGB (190, 190, 196));
+        RECT cr = m_upCloseRect;
+        ::DrawTextW (dc, L"×", -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
     ::SelectObject (dc, m_fontSmall);
     ::SetTextColor (dc, RGB (220, 220, 220));
     int y = static_cast<int> (m_upPopupBox.top) + px (32);
@@ -2494,8 +2581,9 @@ void WinView::paintUpdatePopup (HDC dc)
         y += px (20);
     }
 
-    // ---- 更新内容（细分隔线 + 正文，自动折行；放不下就省略末行）----
-    if (m_upNotesRect.bottom > m_upNotesRect.top && !m_upNotes.empty ())
+    // ---- 更新内容（细分隔线 + 折行正文；超长时裁剪 + 滚动条 + 滚轮滚动）----
+    const int notesViewH = static_cast<int> (m_upNotesRect.bottom - m_upNotesRect.top);
+    if (notesViewH > 0 && !m_upNotes.empty ())
     {
         RECT ln = { m_upNotesRect.left, m_upNotesRect.top - px (4),
                     m_upNotesRect.right, m_upNotesRect.top - px (4) + 1 };
@@ -2504,9 +2592,47 @@ void WinView::paintUpdatePopup (HDC dc)
         ::DeleteObject (lb);
         ::SelectObject (dc, m_fontSmall);
         ::SetTextColor (dc, RGB (190, 190, 190));
+
+        const int save = ::SaveDC (dc);
+        ::IntersectClipRect (dc, m_upNotesRect.left, m_upNotesRect.top,
+                             m_upNotesRect.right + px (4), m_upNotesRect.bottom);
         RECT nr = m_upNotesRect;
+        nr.top    -= m_upNotesScroll;
+        nr.bottom  = nr.top + std::max (m_upNotesContentH, notesViewH);
         ::DrawTextW (dc, m_upNotes.c_str (), (int) m_upNotes.size (), &nr,
-                     DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL | DT_END_ELLIPSIS);
+                     DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+        ::RestoreDC (dc, save);
+
+        const bool scrollable = m_upNotesBar.right > m_upNotesBar.left
+                             && m_upNotesContentH > notesViewH;
+        if (scrollable)
+        {
+            // 轨道
+            HBRUSH tb = ::CreateSolidBrush (RGB (58, 58, 64));
+            ::FillRect (dc, &m_upNotesBar, tb);
+            ::DeleteObject (tb);
+            // 滑块（长度按可视比例，最低 12px 保证能看清）
+            const int trackH = notesViewH;
+            int thumbH = static_cast<int> ((double) notesViewH * notesViewH / m_upNotesContentH);
+            thumbH = std::max (px (12), std::min (trackH, thumbH));
+            const int maxScroll = std::max (1, m_upNotesContentH - notesViewH);
+            const int thumbY = static_cast<int> (m_upNotesBar.top)
+                             + static_cast<int> ((double) m_upNotesScroll / maxScroll
+                                                 * (trackH - thumbH));
+            RECT thumb = { m_upNotesBar.left, static_cast<LONG> (thumbY),
+                           m_upNotesBar.right, static_cast<LONG> (thumbY + thumbH) };
+            HBRUSH hb = ::CreateSolidBrush (RGB (150, 150, 160));
+            ::FillRect (dc, &thumb, hb);
+            ::DeleteObject (hb);
+
+            // 「滚轮查看全部」提示（放可视区下方预留的一行）
+            RECT hr = { m_upNotesRect.left, m_upNotesRect.bottom + px (1),
+                        m_upPopupBox.right - px (16), m_upNotesRect.bottom + px (1) + px (13) };
+            ::SetTextColor (dc, RGB (130, 130, 140));
+            ::DrawTextW (dc, m_upNotesScroll + notesViewH < m_upNotesContentH
+                              ? L"滚轮向下查看全部" : L"滚轮向上回到顶部",
+                         -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
     }
 
     for (const UpPopupBtn& b : m_upPopupBtns)
@@ -2528,6 +2654,14 @@ bool WinView::onUpdatePopupClick (int x, int y)
 {
     if (!m_upPopupVisible) return false;
     layoutUpdatePopup ();
+    // 弹层自己的 ×
+    if (x >= m_upCloseRect.left && x < m_upCloseRect.right
+        && y >= m_upCloseRect.top && y < m_upCloseRect.bottom)
+    {
+        if (m_upState != kUpDownloading && m_upState != kUpInstalling)
+            closeUpdatePopup ();
+        return true;
+    }
     for (const UpPopupBtn& b : m_upPopupBtns)
     {
         RECT hit = b.rc;
@@ -2551,12 +2685,30 @@ bool WinView::onUpdatePopupClick (int x, int y)
     return true;
 }
 
+void WinView::scrollUpdateNotes (int wheelDelta)
+{
+    if (!m_upPopupVisible || m_upState != kUpAvailable || m_upNotes.empty ())
+        return;
+    layoutUpdatePopup ();
+    const int maxScroll = std::max (0, m_upNotesContentH - m_upNotesViewH);
+    if (maxScroll <= 0)
+        return;
+    // 每格（120）滚 36px；触控板的小增量也按比例折算，方向与系统一致
+    const int step = static_cast<int> (-(double) wheelDelta / 120.0 * px (36));
+    const int before = m_upNotesScroll;
+    m_upNotesScroll = std::max (0, std::min (maxScroll, m_upNotesScroll + step));
+    if (m_upNotesScroll != before)
+        ::InvalidateRect (m_hwnd, nullptr, TRUE);
+}
+
 void WinView::toggleUpdatePopup ()
 {
     if (m_upPopupVisible) { closeUpdatePopup (); return; }
     setHelp (false);
     if (m_tsPopupVisible) closeTimeSigPopup ();
+    commitBpmEditIfFocused ();
     m_upPopupVisible = true;
+    m_upNotesScroll = 0;
     showControls (false);
     ::SetFocus (m_hwnd);
     checkUpdateAsync (false);
@@ -2683,23 +2835,40 @@ void WinView::startDownloadAsync ()
         }
         // 写「等 MuseScore 退出 → 备份 → 静默安装 → 失败回滚」批处理
         const std::wstring bundle = currentBundleDir ();
+        // 安装目录现在是中文名（与 Mac 端一致）：cmd 批处理按系统 ANSI 码页读文件，
+        // 直接写 UTF-8 中文路径会变成乱码 → robocopy 找不到目录。这里优先用 8.3 短路径
+        // （纯 ASCII），拿不到短路径时再退回原路径并让批处理切到 UTF-8 码页。
+        std::wstring bundleBat = bundle;
+        bool hasShort = false;
+        {
+            wchar_t sp[MAX_PATH * 2] = {0};
+            const DWORD n = ::GetShortPathNameW (bundle.c_str (), sp, MAX_PATH * 2);
+            if (n > 0 && n < MAX_PATH * 2)
+            {
+                bundleBat = sp;
+                hasShort = true;
+            }
+        }
         const std::wstring backup = dir + L"\\backup.vst3";
         const std::wstring bat = dir + L"\\install_update.bat";
         FILE* bf = ::_wfopen (bat.c_str (), L"wb");
         if (bf)
         {
-            // 路径都是 ASCII（Program Files\Common Files\VST3\DaweiDrumScore.vst3）
+            // 路径都是 ASCII（短路径 / LocalAppData 目录）
             std::wstring script;
-            script += L"@echo off\r\nsetlocal\r\n";
+            script += L"@echo off\r\n";
+            if (!hasShort)
+                script += L"chcp 65001 >nul 2>&1\r\n";
+            script += L"setlocal\r\n";
             script += L"for /L %%i in (1,1,3600) do (\r\n";
             script += L"  tasklist /FI \"IMAGENAME eq MuseScore4.exe\" 2>nul | find /I \"MuseScore4.exe\" >nul && (timeout /t 1 /nobreak >nul & goto :wait)\r\n";
             script += L"  tasklist /FI \"IMAGENAME eq MuseScore.exe\" 2>nul | find /I \"MuseScore.exe\" >nul && (timeout /t 1 /nobreak >nul & goto :wait)\r\n";
             script += L"  goto :go\r\n):wait\r\n:go\r\n";
-            script += L"robocopy \"" + bundle + L"\" \"" + backup + L"\" /MIR /NFL /NDL /NJH /NJS >nul\r\n";
+            script += L"robocopy \"" + bundleBat + L"\" \"" + backup + L"\" /MIR /NFL /NDL /NJH /NJS >nul\r\n";
             script += L"powershell -NoProfile -Command \"$p = Start-Process -FilePath '" + dest
                    + L"' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Verb RunAs -Wait -PassThru; exit $p.ExitCode\"\r\n";
             script += L"if errorlevel 1 (\r\n";
-            script += L"  robocopy \"" + backup + L"\" \"" + bundle + L"\" /MIR /NFL /NDL /NJH /NJS >nul\r\n";
+            script += L"  robocopy \"" + backup + L"\" \"" + bundleBat + L"\" /MIR /NFL /NDL /NJH /NJS >nul\r\n";
             script += L"  rmdir /S /Q \"" + backup + L"\" >nul 2>nul\r\n";
             script += L") else (\r\n  rmdir /S /Q \"" + backup + L"\" >nul 2>nul\r\n)\r\n";
             script += L"del /Q \"" + bat + L"\" >nul 2>nul\r\n";
@@ -2731,6 +2900,7 @@ void WinView::onUpdateMessage (WPARAM wp, LPARAM lp)
         }
         m_upBusy = false;
         m_upNotes.clear ();
+        m_upNotesScroll = 0;
         if (have)
         {
             if (ap::update::isNewerVersion (rel.version, ap::kPluginVersion))
@@ -3332,6 +3502,42 @@ void WinView::applyBpmFromEdit ()
     requestWaveRepaint (false);
 }
 
+// 输入框还握着焦点时立刻提交并收回焦点。只监听 EN_KILLFOCUS 不够：
+// 用户输完 BPM 习惯直接点面板空白处，父窗口本身不抢焦点 → 不会触发失焦 →
+// 输入一直不生效，必须再点个按钮才行（用户实测反馈）。
+void WinView::commitBpmEditIfFocused ()
+{
+    if (!m_bpmEdit || !m_backend)
+        return;
+    if (::GetFocus () != m_bpmEdit)
+        return;
+    applyBpmFromEdit ();
+    if (m_hwnd)
+        ::SetFocus (m_hwnd);
+}
+
+// 标题栏 × / Alt+F4 的关闭请求先经过这里：有浮层开着就只关浮层，
+// 别把用户辛苦打开的插件窗口直接关掉（用户实测：看完帮助下意识点 × 插件就没了）。
+bool WinView::consumeHostClose ()
+{
+    if (m_helpVisible)
+    {
+        hideHelp ();
+        return true;
+    }
+    if (m_upPopupVisible && m_upState != kUpDownloading && m_upState != kUpInstalling)
+    {
+        closeUpdatePopup ();
+        return true;
+    }
+    if (m_tsPopupVisible)
+    {
+        closeTimeSigPopup ();
+        return true;
+    }
+    return false;
+}
+
 void WinView::syncControlsFromBackend ()
 {
     if (!m_backend)
@@ -3439,6 +3645,39 @@ static LRESULT CALLBACK brandSubclassProc (HWND hwnd, UINT msg, WPARAM wp, LPARA
         return TRUE;
     }
     // 动态解析（见 subclassApi 的说明）：拿不到 v6 的 DefSubclassProc 就退回默认过程
+    if (const SubclassApi& api = subclassApi (); api.def)
+        return api.def (hwnd, msg, wp, lp);
+    return ::DefWindowProcW (hwnd, msg, wp, lp);
+}
+
+// BPM 输入框的子类：回车 = 提交（并留在界面里，不失焦）；其余消息原样放行。
+static LRESULT CALLBACK bpmEditSubclassProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                             UINT_PTR /*id*/, DWORD_PTR ref)
+{
+    WinView* v = reinterpret_cast<WinView*> (ref);
+    if (v && msg == WM_KEYDOWN && wp == VK_RETURN)
+    {
+        v->commitBpmEditIfFocused ();
+        return 0;
+    }
+    if (msg == WM_CHAR && (wp == L'\r' || wp == L'\n'))
+        return 0;   // 吞掉回车字符，别让 EDIT 控件「叮」一声
+    if (const SubclassApi& api = subclassApi (); api.def)
+        return api.def (hwnd, msg, wp, lp);
+    return ::DefWindowProcW (hwnd, msg, wp, lp);
+}
+
+// 宿主顶层窗口的子类：用户点标题栏 × 时，如果帮助 / 更新弹层开着，
+// 只关浮层、不关插件窗口（consumeHostClose 返回 true）。
+static LRESULT CALLBACK hostCloseSubclassProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                               UINT_PTR /*id*/, DWORD_PTR ref)
+{
+    WinView* v = reinterpret_cast<WinView*> (ref);
+    if (v && msg == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_CLOSE)
+    {
+        if (v->consumeHostClose ())
+            return 0;
+    }
     if (const SubclassApi& api = subclassApi (); api.def)
         return api.def (hwnd, msg, wp, lp);
     return ::DefWindowProcW (hwnd, msg, wp, lp);
@@ -3739,6 +3978,10 @@ LRESULT CALLBACK mainProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 v->hideHelp ();
                 return 0;
             }
+            // 点在面板空白处：输入框失去焦点（或者根本不会收到 EN_KILLFOCUS），
+            // 这里主动把 BPM 提交掉，用户不用再点个按钮才生效。
+            if (v && msg == WM_LBUTTONDOWN)
+                v->commitBpmEditIfFocused ();
             break;
         case WM_MOUSEWHEEL:
         case WM_MOUSEHWHEEL:
@@ -3756,7 +3999,12 @@ LRESULT CALLBACK mainProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             //    但用户习惯性会往下滚一滚看看还有没有，一滚就关 = 用户报的「刚进去就没了」。
             //    关闭只认鼠标按下（见上面 WM_LBUTTONDOWN 那组）。
             if (help || popup || upopup)
+            {
+                // 更新弹层里的更新日志可以用滚轮上下滚
+                if (upopup && v && msg == WM_MOUSEWHEEL)
+                    v->scrollUpdateNotes (GET_WHEEL_DELTA_WPARAM (wp));
                 return 0;
+            }
             if (v)
             {
                 const int sx = GET_X_LPARAM (lp);   // 滚轮的 lParam 是屏幕坐标

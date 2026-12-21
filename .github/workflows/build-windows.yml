@@ -56,19 +56,39 @@ jobs:
       - name: 编译
         run: cmake --build build --config Release --target DaweiDrumScore --parallel
 
-      # 5) 列出产物，方便排查
+      # 5) 收集产物：MuseScore 在 Windows 上用插件包【内核二进制】的文件名当作
+      #    插件显示名和乐谱里存的插件 id，必须和 macOS 端一致用中文名。编译产物本身
+      #    仍叫 DaweiDrumScore.vst3（避免非 ASCII 路径让 MSBuild 后处理拷贝失败），
+      #    这里复制出中文目录 + 中文内核文件名的正式包。
       - name: 定位产物
         shell: pwsh
         run: |
-          Get-ChildItem -Path build -Recurse -Filter *.vst3 |
-            ForEach-Object { Write-Host "找到：$($_.FullName)" }
+          $bundle = Get-ChildItem -Path build -Recurse -Directory -Filter DaweiDrumScore.vst3 |
+                    Where-Object { $_.FullName -notlike "*\Contents\*" } | Select-Object -First 1
+          if (-not $bundle) { throw "没找到 DaweiDrumScore.vst3 bundle" }
+          Write-Host "找到：$($bundle.FullName)"
+          $cnName = "大伟鼓谱MuseScore音频播放器.vst3"
+          New-Item -ItemType Directory -Force -Path build\dist | Out-Null
+          $dist = Join-Path "build\dist" $cnName
+          if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
+          Copy-Item $bundle.FullName $dist -Recurse -Force
+          $winBin = Join-Path $dist "Contents\x86_64-win"
+          Get-ChildItem $winBin -Filter *.vst3 | ForEach-Object {
+            Rename-Item $_.FullName "大伟鼓谱MuseScore音频播放器.vst3"
+          }
+          # 安装器 setup.iss 从 build\VST3\Release\大伟鼓谱MuseScore音频播放器.vst3 取文件
+          $stage = Join-Path $bundle.Parent.FullName $cnName
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          Copy-Item $dist $stage -Recurse -Force
+          Get-ChildItem -Path build\dist -Recurse | ForEach-Object { Write-Host $_.FullName }
+          Get-ChildItem -Path $stage -Recurse | ForEach-Object { Write-Host $_.FullName }
 
       # 6) 上传原始 bundle（绿色版：解压后手动放进 VST3 目录即可）
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
           name: DaweiDrumScore-Windows-x64
-          path: build/**/*.vst3
+          path: build/dist/*.vst3
           if-no-files-found: error
 
       # 7) 打 Windows 安装器（Inno Setup）。镜像通常预装 Inno，找不到才装。
