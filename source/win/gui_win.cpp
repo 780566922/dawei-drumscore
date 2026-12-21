@@ -2370,6 +2370,31 @@ std::wstring localAppDataDir ()
     return std::wstring ();
 }
 
+/// 后台隐藏启动 PowerShell 脚本（不弹黑窗；宿主退出后仍会继续跑完安装）。
+void launchHiddenPowerShellFile (const std::wstring& file)
+{
+    std::wstring exe = L"powershell.exe";
+    {
+        wchar_t root[MAX_PATH] = {0};
+        const DWORD n = ::GetEnvironmentVariableW (L"SystemRoot", root, MAX_PATH);
+        if (n > 0 && n < MAX_PATH)
+            exe = std::wstring (root) + L"\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    }
+    const std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \""
+                            + file + L"\"";
+    std::vector<wchar_t> cmd (args.begin (), args.end ());
+    cmd.push_back (L'\0');
+    STARTUPINFOW si = {};
+    si.cb = sizeof (si);
+    PROCESS_INFORMATION pi = {};
+    if (::CreateProcessW (exe.c_str (), cmd.data (), nullptr, nullptr, FALSE,
+                          CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+    {
+        ::CloseHandle (pi.hThread);
+        ::CloseHandle (pi.hProcess);
+    }
+}
+
 } // namespace
 
 void WinView::refreshUpdateButton ()
@@ -2833,48 +2858,63 @@ void WinView::startDownloadAsync ()
             ::PostMessageW (hwnd, WM_APP_UPDATE, 2, 0);
             return;
         }
-        // 写「等 MuseScore 退出 → 备份 → 静默安装 → 失败回滚」批处理
+        // 写「等 MuseScore 退出 → 备份 → 静默安装 → 失败回滚」的 PowerShell 脚本。
+        // 不能再用 .bat：Windows 上中文用户名 / 中文插件目录用 cmd 的 ANSI 码页
+        // 读写会变成乱码（robocopy / setup.exe 路径都找不到）。交给 PowerShell 按
+        // Unicode 处理；脚本带 UTF-8 BOM，Windows PowerShell 5.1 才会按 UTF-8 解析。
         const std::wstring bundle = currentBundleDir ();
-        // 安装目录现在是中文名（与 Mac 端一致）：cmd 批处理按系统 ANSI 码页读文件，
-        // 直接写 UTF-8 中文路径会变成乱码 → robocopy 找不到目录。这里优先用 8.3 短路径
-        // （纯 ASCII），拿不到短路径时再退回原路径并让批处理切到 UTF-8 码页。
-        std::wstring bundleBat = bundle;
-        bool hasShort = false;
-        {
-            wchar_t sp[MAX_PATH * 2] = {0};
-            const DWORD n = ::GetShortPathNameW (bundle.c_str (), sp, MAX_PATH * 2);
-            if (n > 0 && n < MAX_PATH * 2)
-            {
-                bundleBat = sp;
-                hasShort = true;
-            }
-        }
         const std::wstring backup = dir + L"\\backup.vst3";
-        const std::wstring bat = dir + L"\\install_update.bat";
-        FILE* bf = ::_wfopen (bat.c_str (), L"wb");
-        if (bf)
+        const std::wstring ps1 = dir + L"\\install_update.ps1";
+        // 清掉旧版本留下的批处理与临时目录，免得多余文件干扰
+        ::DeleteFileW ((dir + L"\\install_update.bat").c_str ());
+        auto psQuote = [] (const std::wstring& in) {
+            std::wstring out;
+            out.reserve (in.size () + 8);
+            for (wchar_t ch : in)
+            {
+                if (ch == L'\'') out += L"''";
+                else out += ch;
+            }
+            return out;
+        };
+        std::wstring script;
+        script += L"$ErrorActionPreference = 'SilentlyContinue'\r\n";
+        script += L"$bundle = '" + psQuote (bundle) + L"'\r\n";
+        script += L"$backup = '" + psQuote (backup) + L"'\r\n";
+        script += L"$setup  = '" + psQuote (dest) + L"'\r\n";
+        script += L"$logDir = '" + psQuote (dir) + L"'\r\n";
+        script += L"for ($i = 0; $i -lt 3600; $i++) {\r\n";
+        script += L"  $procs = Get-Process -Name 'MuseScore4','MuseScore' -ErrorAction SilentlyContinue\r\n";
+        script += L"  if (-not $procs) { break }\r\n";
+        script += L"  Start-Sleep -Seconds 1\r\n";
+        script += L"}\r\n";
+        script += L"Start-Sleep -Milliseconds 500\r\n";
+        script += L"$hadBundle = Test-Path -LiteralPath $bundle\r\n";
+        script += L"if ($hadBundle) {\r\n";
+        script += L"  Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue\r\n";
+        script += L"  Copy-Item -LiteralPath $bundle -Destination $backup -Recurse -Force -ErrorAction SilentlyContinue\r\n";
+        script += L"}\r\n";
+        script += L"$code = 1\r\n";
+        script += L"try {\r\n";
+        script += L"  $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Verb RunAs -Wait -PassThru -ErrorAction Stop\r\n";
+        script += L"  $code = $p.ExitCode\r\n";
+        script += L"} catch { $code = 1 }\r\n";
+        script += L"if ($code -ne 0 -and $hadBundle -and (Test-Path -LiteralPath $backup)) {\r\n";
+        script += L"  Remove-Item -LiteralPath $bundle -Recurse -Force -ErrorAction SilentlyContinue\r\n";
+        script += L"  Copy-Item -LiteralPath $backup -Destination $bundle -Recurse -Force -ErrorAction SilentlyContinue\r\n";
+        script += L"}\r\n";
+        script += L"try { Set-Content -LiteralPath (Join-Path $logDir 'install_result.txt') -Value ('code=' + $code + ' at=' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) -Encoding UTF8 } catch {}\r\n";
+        script += L"Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue\r\n";
+        script += L"Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue\r\n";
+        script += L"Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n";
+        FILE* pf = ::_wfopen (ps1.c_str (), L"wb");
+        if (pf)
         {
-            // 路径都是 ASCII（短路径 / LocalAppData 目录）
-            std::wstring script;
-            script += L"@echo off\r\n";
-            if (!hasShort)
-                script += L"chcp 65001 >nul 2>&1\r\n";
-            script += L"setlocal\r\n";
-            script += L"for /L %%i in (1,1,3600) do (\r\n";
-            script += L"  tasklist /FI \"IMAGENAME eq MuseScore4.exe\" 2>nul | find /I \"MuseScore4.exe\" >nul && (timeout /t 1 /nobreak >nul & goto :wait)\r\n";
-            script += L"  tasklist /FI \"IMAGENAME eq MuseScore.exe\" 2>nul | find /I \"MuseScore.exe\" >nul && (timeout /t 1 /nobreak >nul & goto :wait)\r\n";
-            script += L"  goto :go\r\n):wait\r\n:go\r\n";
-            script += L"robocopy \"" + bundleBat + L"\" \"" + backup + L"\" /MIR /NFL /NDL /NJH /NJS >nul\r\n";
-            script += L"powershell -NoProfile -Command \"$p = Start-Process -FilePath '" + dest
-                   + L"' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Verb RunAs -Wait -PassThru; exit $p.ExitCode\"\r\n";
-            script += L"if errorlevel 1 (\r\n";
-            script += L"  robocopy \"" + backup + L"\" \"" + bundleBat + L"\" /MIR /NFL /NDL /NJH /NJS >nul\r\n";
-            script += L"  rmdir /S /Q \"" + backup + L"\" >nul 2>nul\r\n";
-            script += L") else (\r\n  rmdir /S /Q \"" + backup + L"\" >nul 2>nul\r\n)\r\n";
-            script += L"del /Q \"" + bat + L"\" >nul 2>nul\r\n";
+            const char bom[3] = { '\xEF', '\xBB', '\xBF' };
+            std::fwrite (bom, 1, sizeof bom, pf);
             const std::string narrow = narrowUtf8 (script);
-            std::fwrite (narrow.data (), 1, narrow.size (), bf);
-            std::fclose (bf);
+            std::fwrite (narrow.data (), 1, narrow.size (), pf);
+            std::fclose (pf);
         }
         ::PostMessageW (hwnd, WM_APP_UPDATE, 2, reinterpret_cast<LPARAM> (new std::wstring (dest)));
     }).detach ();
@@ -2955,9 +2995,9 @@ void WinView::onUpdateMessage (WPARAM wp, LPARAM lp)
         {
             m_upState = kUpInstalled;
             m_upDetail = "已准备更新";
-            // 启动延迟安装批处理（等 MuseScore 退出后静默安装）
-            const std::wstring bat = localAppDataDir () + L"\\DaweiDrumScore\\update\\install_update.bat";
-            ::ShellExecuteW (nullptr, L"open", bat.c_str (), nullptr, nullptr, SW_HIDE);
+            // 启动延迟安装脚本（等 MuseScore 退出后静默安装；中文路径由 PowerShell 处理）
+            const std::wstring ps1 = localAppDataDir () + L"\\DaweiDrumScore\\update\\install_update.ps1";
+            launchHiddenPowerShellFile (ps1);
         }
         else
         {
