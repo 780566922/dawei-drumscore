@@ -251,6 +251,23 @@ public:
     {
         if (APlayProcessor* p = currentProcessor ()) p->clearTimeSigChange (bar);
     }
+
+    //---- BPM 变化（按小节覆盖）----
+    // ⚠️ 同拍号：必须转发（基类默认实现 = 空表 / 空写，漏转发是静默失效）。
+    void getBpmChanges (std::vector<ap::TempoChange>& out) const override
+    {
+        APlayProcessor* p = currentProcessor ();
+        if (p) { p->getBpmChanges (out); return; }
+        out.clear ();
+    }
+    void setBpmChange (int bar, double bpm) override
+    {
+        if (APlayProcessor* p = currentProcessor ()) p->setBpmChange (bar, bpm);
+    }
+    void clearBpmChange (int bar) override
+    {
+        if (APlayProcessor* p = currentProcessor ()) p->clearBpmChange (bar);
+    }
 };
 
 } // namespace
@@ -353,11 +370,12 @@ tresult PLUGIN_API APlayProcessor::setState (IBStream* state)
 {
     if (!state) return kResultOk;
 
-    // 状态是「整体替换」语义：先把拍号变化表清空。若存档里没有对应数据块
-    // （旧工程 / 从没设过变化），它就是空的，而不是留着上一份存档的残留。
+    // 状态是「整体替换」语义：先把拍号变化表 / BPM 变化表清空。若存档里没有对应
+    // 数据块（旧工程 / 从没设过变化），它就是空的，而不是留着上一份存档的残留。
     {
         std::lock_guard<std::mutex> lk (m_tsMutex);
         m_tsChanges.clear ();
+        m_bpmChanges.clear ();
     }
 
     for (int guard = 0; guard < 64; ++guard)
@@ -443,6 +461,31 @@ tresult PLUGIN_API APlayProcessor::setState (IBStream* state)
                 m_tsChanges.swap (incoming);
                 break;
             }
+            case kIdBpmMap:
+            {
+                // int32 条数，随后每条：(int32 bar, int32 bpmFloatBits)
+                std::map<int, ap::TempoChange> incoming;
+                int32 cnt = 0;
+                if (state->read (&cnt, sizeof cnt) == kResultOk && cnt > 0 && cnt < 4096)
+                {
+                    for (int32 i = 0; i < cnt; ++i)
+                    {
+                        int32 b = 1, bits = 0;
+                        if (state->read (&b, sizeof b) != kResultOk) break;
+                        if (state->read (&bits, sizeof bits) != kResultOk) break;
+                        float fb = 0.f;
+                        std::memcpy (&fb, &bits, sizeof fb);
+                        if (!(fb > 0.f)) continue;
+                        ap::TempoChange c;
+                        c.bar = (b < 1) ? 1 : (b > 1000000 ? 1000000 : b);
+                        c.bpm = ap::normalizeTempoBpm (static_cast<double> (fb), 120.0);
+                        incoming[c.bar] = c;   // 同一小节重复出现时后者胜
+                    }
+                }
+                std::lock_guard<std::mutex> lk (m_tsMutex);
+                m_bpmChanges.swap (incoming);
+                break;
+            }
             case kIdFilePath:
             {
                 if (size > 0 && size < 8192)
@@ -513,6 +556,24 @@ tresult PLUGIN_API APlayProcessor::getState (IBStream* state)
             buf.push_back (static_cast<int32> (kv.second.denom));
         }
         writeChunk (kIdTimeSigMap, buf.data (),
+                    static_cast<int32> (buf.size () * sizeof (int32)));
+    }
+
+    // BPM 变化表：int32 条数，随后每条 (int32 bar, int32 bpmFloatBits)。
+    {
+        std::lock_guard<std::mutex> lk (m_tsMutex);
+        std::vector<int32> buf;
+        buf.reserve (m_bpmChanges.size () * 2 + 1);
+        buf.push_back (static_cast<int32> (m_bpmChanges.size ()));
+        for (const auto& kv : m_bpmChanges)
+        {
+            const float fb = static_cast<float> (kv.second.bpm);
+            int32 bits = 0;
+            std::memcpy (&bits, &fb, sizeof bits);
+            buf.push_back (static_cast<int32> (kv.second.bar));
+            buf.push_back (bits);
+        }
+        writeChunk (kIdBpmMap, buf.data (),
                     static_cast<int32> (buf.size () * sizeof (int32)));
     }
 
@@ -785,6 +846,7 @@ bool APlayProcessor::loadFile (const std::string& path)
 
     // 拍号变化表同理：它是「这首歌的谱面长什么样」，换歌必须重设。
     clearTimeSigChanges ();
+    clearBpmChanges ();
 
     loadCurrentFile ();
 
@@ -803,6 +865,7 @@ void APlayProcessor::unloadFile ()
     m_loadedOk = false;
     setViewState (0.0, 0.0);  // 没音频了，旧视野也不该留到下一首
     clearTimeSigChanges ();   // 同上：旧谱面的拍号变化不能带到下一首
+    clearBpmChanges ();
 }
 
 bool APlayProcessor::hasAudio () const { return m_player.hasAudio (); }
@@ -825,6 +888,9 @@ void APlayProcessor::waveformPeaks (std::vector<float>& out, int buckets,
 
         // 取样区间：调用方（波形视图）给的是「当前可见的时间段」。
         // 放大之后只统计可见部分，波峰才有细节 —— 否则永远是全曲平均，看不出鼓点。
+        // ⚠️ 不再把区间钳进 [0, 时长]：负偏移时视野允许退到音频 0 秒左侧
+        //    （否则第 1 小节永远看不到），钳掉负区会让波形错位、挤进画面左侧。
+        //    这里按【完整请求区间】均分桶，落不进音频的桶保持 0，波形就能画在正确位置。
         double f0 = fromSec;
         double f1 = toSec;
         if (!(f1 > f0))
@@ -832,38 +898,38 @@ void APlayProcessor::waveformPeaks (std::vector<float>& out, int buckets,
             f0 = 0.0;
             f1 = d.durationSec ();
         }
-        if (f0 < 0.0) f0 = 0.0;
-        if (f1 > d.durationSec ()) f1 = d.durationSec ();
-        if (f1 <= f0) return;
+        if (!(f1 > f0)) return;
 
-        size_t s0 = static_cast<size_t> (f0 * d.sampleRate);
-        size_t s1 = static_cast<size_t> (f1 * d.sampleRate);
-        if (s0 >= n) return;
-        if (s1 > n) s1 = n;
-        if (s1 <= s0) return;
-
-        const size_t b = out.size ();
-        const double span = static_cast<double> (s1 - s0);
+        const double durSec = d.durationSec ();
+        const size_t b      = out.size ();
+        const double span   = f1 - f0;
         for (size_t i = 0; i < b; ++i)
         {
-            const size_t a0 = s0 + static_cast<size_t> (span * static_cast<double> (i) / static_cast<double> (b));
-            size_t a1 = s0 + static_cast<size_t> (span * static_cast<double> (i + 1) / static_cast<double> (b));
-            if (a1 <= a0) a1 = a0 + 1;
-            if (a1 > s1) a1 = s1;
+            double a = f0 + span * static_cast<double> (i) / static_cast<double> (b);
+            double c = f0 + span * static_cast<double> (i + 1) / static_cast<double> (b);
+            if (c <= 0.0 || a >= durSec) continue;   // 整个桶都在音频之外 → 保持 0
+            if (a < 0.0) a = 0.0;
+            if (c > durSec) c = durSec;
+
+            size_t s0 = static_cast<size_t> (a * d.sampleRate);
+            size_t s1 = static_cast<size_t> (c * d.sampleRate);
+            if (s0 >= n) continue;
+            if (s1 > n) s1 = n;
+            if (s1 <= s0) continue;
 
             // 抽样步长：全览一首 4 分钟的歌，每个桶有上万个采样，
             // 逐个遍历要上千万次 —— 滚动时界面会卡。这里限制每桶最多看
             // 约 128 个点。放大到看得清单个鼓点的时候步长自动回到 1，不受影响。
-            size_t stride = (a1 - a0) / 128;
+            size_t stride = (s1 - s0) / 128;
             if (stride < 1) stride = 1;
 
             float peak = 0.f;
-            for (size_t j = a0; j < a1; j += stride)
+            for (size_t j = s0; j < s1; j += stride)
             {
                 float v = d.samples[j * ch];
                 if (ch >= 2) v = (v + d.samples[j * ch + 1]) * 0.5f;
-                const float a = std::fabs (v);
-                if (a > peak) peak = a;
+                const float av = std::fabs (v);
+                if (av > peak) peak = av;
             }
             out[i] = peak;
         }
@@ -920,6 +986,37 @@ void APlayProcessor::clearTimeSigChange (int bar)
 {
     std::lock_guard<std::mutex> lk (m_tsMutex);
     m_tsChanges.erase (bar);
+}
+
+//---- BPM 变化（按小节覆盖；独立于拍号变化）-----------------------------------
+void APlayProcessor::clearBpmChanges ()
+{
+    std::lock_guard<std::mutex> lk (m_tsMutex);
+    m_bpmChanges.clear ();
+}
+
+void APlayProcessor::getBpmChanges (std::vector<ap::TempoChange>& out) const
+{
+    std::lock_guard<std::mutex> lk (m_tsMutex);
+    out.clear ();
+    out.reserve (m_bpmChanges.size ());
+    for (const auto& kv : m_bpmChanges) out.push_back (kv.second);
+}
+
+void APlayProcessor::setBpmChange (int bar, double bpm)
+{
+    if (bar < 1) bar = 1;
+    ap::TempoChange c;
+    c.bar = bar;
+    c.bpm = ap::normalizeTempoBpm (bpm, 120.0);
+    std::lock_guard<std::mutex> lk (m_tsMutex);
+    m_bpmChanges[bar] = c;
+}
+
+void APlayProcessor::clearBpmChange (int bar)
+{
+    std::lock_guard<std::mutex> lk (m_tsMutex);
+    m_bpmChanges.erase (bar);
 }
 
 ap::PlugView::Backend::HostTimeline APlayProcessor::hostTimeline () const

@@ -1,0 +1,532 @@
+//==============================================================================
+// update.h — 检测更新（三端共用：版本号比较、Release JSON 解析、资产选择、SHA-256）
+//
+// 纯 C++17，不依赖任何平台框架：macOS / Windows / Linux 的界面层各自负责
+// 发 HTTP 请求与安装，但「怎么比较版本、怎么从 Release JSON 里取下载地址、
+// 校验下载文件」三端共用这一份，免得同一语义写三遍写歪。
+// 参考屏幕绘制工具的做法：GitHub releases API + releases/latest 重定向
+// 双路兜底；下载走公共镜像前缀再直连；逐段比较版本号。
+//==============================================================================
+#pragma once
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace ap {
+namespace update {
+
+inline constexpr const char* kRepoSlug        = "780566922/dawei-drumscore";
+inline constexpr const char* kReleasesPageUrl = "https://github.com/780566922/dawei-drumscore/releases";
+inline constexpr const char* kLatestApiUrl    = "https://api.github.com/repos/780566922/dawei-drumscore/releases/latest";
+inline constexpr const char* kLatestRedirectUrl = "https://github.com/780566922/dawei-drumscore/releases/latest";
+
+/// 下载加速前缀（与屏幕绘制工具同一批）；下载时先走镜像，再直连。
+inline const std::vector<std::string>& mirrorPrefixes ()
+{
+    static const std::vector<std::string> v = {
+        "https://gh-proxy.com/",
+        "https://gh-proxy.org/",
+        "https://ghfast.top/",
+        "https://ghproxy.net/",
+    };
+    return v;
+}
+
+struct Asset
+{
+    std::string name;
+    std::string url;
+    std::string sha256;   ///< 来自 API 的 digest 字段（可能为空）
+    long long   size = 0;
+};
+
+struct Release
+{
+    std::string        tag;
+    std::string        version;   ///< 去掉 v 前缀
+    std::string        htmlUrl;
+    std::vector<Asset> assets;
+};
+
+//------------------------------------------------------------------------------
+// 版本号比较（逐段数字比较；缺段按 0）
+//------------------------------------------------------------------------------
+inline std::string normalizeVersionTag (const std::string& tag)
+{
+    std::string v = tag;
+    while (!v.empty () && (v.front () == 'v' || v.front () == 'V')) v.erase (v.begin ());
+    return v;
+}
+
+inline std::vector<int> versionParts (const std::string& raw)
+{
+    const std::string s = normalizeVersionTag (raw);
+    std::vector<int> parts;
+    int cur = 0;
+    bool has = false;
+    for (char ch : s)
+    {
+        if (ch >= '0' && ch <= '9')
+        {
+            cur = cur * 10 + (ch - '0');
+            has = true;
+        }
+        else if (ch == '.')
+        {
+            if (!has) break;
+            parts.push_back (cur);
+            cur = 0;
+            has = false;
+        }
+        else
+            break;
+    }
+    if (has) parts.push_back (cur);
+    if (parts.empty ()) parts.push_back (0);
+    return parts;
+}
+
+inline bool isNewerVersion (const std::string& latest, const std::string& current)
+{
+    const std::vector<int> a = versionParts (latest);
+    const std::vector<int> b = versionParts (current);
+    const size_t n = std::max (a.size (), b.size ());
+    for (size_t i = 0; i < n; ++i)
+    {
+        const int x = i < a.size () ? a[i] : 0;
+        const int y = i < b.size () ? b[i] : 0;
+        if (x != y) return x > y;
+    }
+    return false;
+}
+
+//------------------------------------------------------------------------------
+// 极小 JSON 解析器（只为本功能服务：GitHub 的 release JSON 是标准 JSON）
+//------------------------------------------------------------------------------
+struct Json
+{
+    enum Type { Null, Bool, Number, String, Array, Object } type = Null;
+    bool        b = false;
+    double      num = 0.0;
+    std::string str;
+    std::vector<Json> arr;
+    std::vector<std::pair<std::string, Json>> obj;
+
+    const Json* find (const char* key) const
+    {
+        if (type != Object) return nullptr;
+        for (const auto& kv : obj)
+            if (kv.first == key) return &kv.second;
+        return nullptr;
+    }
+    std::string stringAt (const char* key) const
+    {
+        const Json* v = find (key);
+        return (v && v->type == String) ? v->str : std::string ();
+    }
+    long long intAt (const char* key) const
+    {
+        const Json* v = find (key);
+        return (v && v->type == Number) ? static_cast<long long> (v->num) : 0;
+    }
+};
+
+class JsonParser
+{
+public:
+    explicit JsonParser (const std::string& s) : m_s (s) {}
+
+    bool parse (Json& out)
+    {
+        skipWs ();
+        if (!parseValue (out, 0)) return false;
+        skipWs ();
+        return true;
+    }
+
+private:
+    const std::string& m_s;
+    size_t m_i = 0;
+
+    void skipWs ()
+    {
+        while (m_i < m_s.size () && (m_s[m_i] == ' ' || m_s[m_i] == '\t'
+                                     || m_s[m_i] == '\n' || m_s[m_i] == '\r'))
+            ++m_i;
+    }
+
+    bool parseValue (Json& out, int depth)
+    {
+        if (depth > 32 || m_i >= m_s.size ()) return false;
+        const char c = m_s[m_i];
+        if (c == '{') return parseObject (out, depth + 1);
+        if (c == '[') return parseArray (out, depth + 1);
+        if (c == '"')
+        {
+            out.type = Json::String;
+            return parseString (out.str);
+        }
+        if (c == 't' && m_s.compare (m_i, 4, "true") == 0)
+        {
+            out.type = Json::Bool; out.b = true; m_i += 4; return true;
+        }
+        if (c == 'f' && m_s.compare (m_i, 5, "false") == 0)
+        {
+            out.type = Json::Bool; out.b = false; m_i += 5; return true;
+        }
+        if (c == 'n' && m_s.compare (m_i, 4, "null") == 0)
+        {
+            out.type = Json::Null; m_i += 4; return true;
+        }
+        return parseNumber (out);
+    }
+
+    bool parseString (std::string& out)
+    {
+        if (m_i >= m_s.size () || m_s[m_i] != '"') return false;
+        ++m_i;
+        out.clear ();
+        while (m_i < m_s.size ())
+        {
+            const char c = m_s[m_i++];
+            if (c == '"') return true;
+            if (c == '\\' && m_i < m_s.size ())
+            {
+                const char e = m_s[m_i++];
+                switch (e)
+                {
+                    case 'n': out.push_back ('\n'); break;
+                    case 't': out.push_back ('\t'); break;
+                    case 'r': out.push_back ('\r'); break;
+                    case 'b': out.push_back ('\b'); break;
+                    case 'f': out.push_back ('\f'); break;
+                    case 'u':
+                    {
+                        if (m_i + 4 <= m_s.size ())
+                        {
+                            unsigned cp = 0;
+                            for (int k = 0; k < 4; ++k)
+                            {
+                                const char h = m_s[m_i + k];
+                                cp <<= 4;
+                                if (h >= '0' && h <= '9') cp |= (unsigned) (h - '0');
+                                else if (h >= 'a' && h <= 'f') cp |= (unsigned) (h - 'a' + 10);
+                                else if (h >= 'A' && h <= 'F') cp |= (unsigned) (h - 'A' + 10);
+                            }
+                            m_i += 4;
+                            if (cp < 0x80) out.push_back ((char) cp);
+                            else if (cp < 0x800)
+                            {
+                                out.push_back ((char) (0xC0 | (cp >> 6)));
+                                out.push_back ((char) (0x80 | (cp & 0x3F)));
+                            }
+                            else
+                            {
+                                out.push_back ((char) (0xE0 | (cp >> 12)));
+                                out.push_back ((char) (0x80 | ((cp >> 6) & 0x3F)));
+                                out.push_back ((char) (0x80 | (cp & 0x3F)));
+                            }
+                        }
+                        break;
+                    }
+                    default: out.push_back (e); break;
+                }
+            }
+            else
+                out.push_back (c);
+        }
+        return false;
+    }
+
+    bool parseNumber (Json& out)
+    {
+        const size_t start = m_i;
+        if (m_i < m_s.size () && (m_s[m_i] == '-' || m_s[m_i] == '+')) ++m_i;
+        bool any = false;
+        while (m_i < m_s.size () && ((m_s[m_i] >= '0' && m_s[m_i] <= '9')
+                                     || m_s[m_i] == '.' || m_s[m_i] == 'e' || m_s[m_i] == 'E'
+                                     || m_s[m_i] == '-' || m_s[m_i] == '+'))
+        {
+            any = true;
+            ++m_i;
+        }
+        if (!any) return false;
+        out.type = Json::Number;
+        out.num = std::atof (m_s.substr (start, m_i - start).c_str ());
+        return true;
+    }
+
+    bool parseArray (Json& out, int depth)
+    {
+        out.type = Json::Array;
+        ++m_i;   // [
+        skipWs ();
+        if (m_i < m_s.size () && m_s[m_i] == ']') { ++m_i; return true; }
+        while (m_i < m_s.size ())
+        {
+            Json v;
+            if (!parseValue (v, depth)) return false;
+            out.arr.push_back (std::move (v));
+            skipWs ();
+            if (m_i < m_s.size () && m_s[m_i] == ',') { ++m_i; skipWs (); continue; }
+            if (m_i < m_s.size () && m_s[m_i] == ']') { ++m_i; return true; }
+            return false;
+        }
+        return false;
+    }
+
+    bool parseObject (Json& out, int depth)
+    {
+        out.type = Json::Object;
+        ++m_i;   // {
+        skipWs ();
+        if (m_i < m_s.size () && m_s[m_i] == '}') { ++m_i; return true; }
+        while (m_i < m_s.size ())
+        {
+            skipWs ();
+            std::string key;
+            if (!parseString (key)) return false;
+            skipWs ();
+            if (m_i >= m_s.size () || m_s[m_i] != ':') return false;
+            ++m_i;
+            skipWs ();
+            Json v;
+            if (!parseValue (v, depth)) return false;
+            out.obj.push_back ({ std::move (key), std::move (v) });
+            skipWs ();
+            if (m_i < m_s.size () && m_s[m_i] == ',') { ++m_i; continue; }
+            if (m_i < m_s.size () && m_s[m_i] == '}') { ++m_i; return true; }
+            return false;
+        }
+        return false;
+    }
+};
+
+/// 解析 GitHub「releases/latest」的 JSON → Release；格式不对返回 false。
+inline bool parseLatestRelease (const std::string& json, Release& out)
+{
+    out = Release ();
+    Json root;
+    JsonParser p (json);
+    if (!p.parse (root)) return false;
+    const Json* tagNode = root.find ("tag_name");
+    if (!tagNode || tagNode->type != Json::String) return false;
+    out.tag = tagNode->str;
+    while (!out.tag.empty () && (out.tag.back () == ' ' || out.tag.back () == '\n'))
+        out.tag.pop_back ();
+    if (out.tag.empty ()) return false;
+    out.version = normalizeVersionTag (out.tag);
+
+    out.htmlUrl = root.stringAt ("html_url");
+    if (out.htmlUrl.empty ())
+        out.htmlUrl = std::string (kReleasesPageUrl) + "/tag/" + out.tag;
+
+    const Json* assets = root.find ("assets");
+    if (assets && assets->type == Json::Array)
+    {
+        for (const Json& a : assets->arr)
+        {
+            if (a.type != Json::Object) continue;
+            Asset x;
+            x.name = a.stringAt ("name");
+            x.url  = a.stringAt ("browser_download_url");
+            if (x.name.empty () || x.url.empty ()) continue;
+            x.size = a.intAt ("size");
+            const std::string digest = a.stringAt ("digest");
+            if (digest.compare (0, 7, "sha256:") == 0)
+                x.sha256 = digest.substr (7);
+            out.assets.push_back (std::move (x));
+        }
+    }
+    return true;
+}
+
+/// 没有 API 结果时（限流 / 被墙），按 tag 直接拼出下载地址。
+inline Release releaseFromTag (const std::string& tag, int platform)
+{
+    Release r;
+    r.tag     = tag;
+    r.version = normalizeVersionTag (tag);
+    r.htmlUrl = std::string (kReleasesPageUrl) + "/tag/" + tag;
+    return r;
+}
+
+enum Platform { kMac = 0, kWindows = 1, kLinux = 2 };
+
+/// 这个平台该下载哪个资产（按名字约定找，找不到就退而求其次）。
+inline std::string expectedAssetName (const std::string& tag, int platform, bool& ok)
+{
+    ok = true;
+    const std::string v = normalizeVersionTag (tag);
+    if (platform == kMac)     return "DaweiDrumScore-" + v + "-macOS.pkg";
+    if (platform == kWindows) return "DaweiDrumScore-" + v + "-Windows-Setup.exe";
+    return "DaweiDrumScore-" + v + "-Linux-x86_64.tar.gz";
+}
+
+inline bool pickUpdateAsset (const std::vector<Asset>& assets, const std::string& tag,
+                             int platform, Asset& out)
+{
+    bool ok = false;
+    const std::string want = expectedAssetName (tag, platform, ok);
+    for (const Asset& a : assets)
+        if (a.name == want) { out = a; return true; }
+    // 名字有出入时按平台特征兜底
+    for (const Asset& a : assets)
+    {
+        std::string n = a.name;
+        for (char& ch : n) ch = (char) std::tolower ((unsigned char) ch);
+        if (platform == kMac && n.find ("macos") != std::string::npos && n.size () > 4
+            && n.substr (n.size () - 4) == ".pkg")
+        { out = a; return true; }
+        if (platform == kWindows && n.find ("windows") != std::string::npos
+            && n.size () > 4 && n.substr (n.size () - 4) == ".exe")
+        { out = a; return true; }
+        if (platform == kLinux && n.find ("linux") != std::string::npos
+            && n.size () > 7 && n.substr (n.size () - 7) == ".tar.gz")
+        { out = a; return true; }
+    }
+    return false;
+}
+
+/// 按约定直接拼资产下载地址（API 不可用时的兜底，用于「双击下载地址」类兜底）。
+inline std::string downloadUrlFor (const std::string& tag, const Asset& a)
+{
+    (void) tag;
+    return a.url;
+}
+
+/// 下载候选地址：镜像前缀 + 原地址（原地址最后）。
+inline std::vector<std::string> downloadCandidates (const std::string& url)
+{
+    std::vector<std::string> out;
+    const std::string low = url;
+    const bool isGh = low.find ("https://github.com/") == 0;
+    if (isGh)
+    {
+        for (const std::string& p : mirrorPrefixes ())
+            out.push_back (p + url);
+    }
+    out.push_back (url);
+    return out;
+}
+
+//------------------------------------------------------------------------------
+// SHA-256（校验下载文件；三端 + 验证器共用同一份实现）
+//------------------------------------------------------------------------------
+class Sha256
+{
+public:
+    Sha256 () { reset (); }
+
+    void reset ()
+    {
+        m_h[0] = 0x6a09e667u; m_h[1] = 0xbb67ae85u; m_h[2] = 0x3c6ef372u; m_h[3] = 0xa54ff53au;
+        m_h[4] = 0x510e527fu; m_h[5] = 0x9b05688cu; m_h[6] = 0x1f83d9abu; m_h[7] = 0x5be0cd19u;
+        m_len = 0;
+        m_bufLen = 0;
+    }
+
+    void update (const void* data, size_t n)
+    {
+        const uint8_t* p = static_cast<const uint8_t*> (data);
+        m_len += n;
+        while (n > 0)
+        {
+            const size_t take = std::min (n, sizeof (m_buf) - m_bufLen);
+            std::memcpy (m_buf + m_bufLen, p, take);
+            m_bufLen += take;
+            p += take;
+            n -= take;
+            if (m_bufLen == 64) { block (m_buf); m_bufLen = 0; }
+        }
+    }
+
+    std::string finalHex ()
+    {
+        const uint64_t bits = m_len * 8;
+        const uint8_t padByte = 0x80;
+        update (&padByte, 1);
+        uint8_t zero = 0;
+        while (m_bufLen != 56) update (&zero, 1);
+        uint8_t lenBuf[8];
+        for (int i = 0; i < 8; ++i) lenBuf[i] = (uint8_t) (bits >> (56 - 8 * i));
+        update (lenBuf, 8);
+
+        static const char* hex = "0123456789abcdef";
+        std::string out;
+        out.reserve (64);
+        for (int i = 0; i < 8; ++i)
+        {
+            for (int j = 3; j >= 0; --j)
+            {
+                const uint8_t byte = (uint8_t) (m_h[i] >> (j * 8));
+                out.push_back (hex[byte >> 4]);
+                out.push_back (hex[byte & 15]);
+            }
+        }
+        return out;
+    }
+
+private:
+    uint32_t m_h[8];
+    uint64_t m_len;
+    uint8_t  m_buf[64];
+    size_t   m_bufLen;
+
+    static uint32_t rotr (uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+    void block (const uint8_t* b)
+    {
+        static const uint32_t K[64] = {
+            0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+            0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+            0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+            0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+            0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+            0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+            0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+            0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+        };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = (uint32_t (b[i * 4]) << 24) | (uint32_t (b[i * 4 + 1]) << 16)
+                 | (uint32_t (b[i * 4 + 2]) << 8) | uint32_t (b[i * 4 + 3]);
+        for (int i = 16; i < 64; ++i)
+        {
+            const uint32_t s0 = rotr (w[i - 15], 7) ^ rotr (w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr (w[i - 2], 17) ^ rotr (w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = m_h[0], bb = m_h[1], c = m_h[2], d = m_h[3];
+        uint32_t e = m_h[4], f = m_h[5], g = m_h[6], h = m_h[7];
+        for (int i = 0; i < 64; ++i)
+        {
+            const uint32_t S1 = rotr (e, 6) ^ rotr (e, 11) ^ rotr (e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = h + S1 + ch + K[i] + w[i];
+            const uint32_t S0 = rotr (a, 2) ^ rotr (a, 13) ^ rotr (a, 22);
+            const uint32_t maj = (a & bb) ^ (a & c) ^ (bb & c);
+            const uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = bb; bb = a; a = t1 + t2;
+        }
+        m_h[0] += a; m_h[1] += bb; m_h[2] += c; m_h[3] += d;
+        m_h[4] += e; m_h[5] += f; m_h[6] += g; m_h[7] += h;
+    }
+};
+
+inline std::string sha256Hex (const std::string& data)
+{
+    Sha256 s;
+    s.update (data.data (), data.size ());
+    return s.finalHex ();
+}
+
+} // namespace update
+} // namespace ap

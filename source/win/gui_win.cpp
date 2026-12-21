@@ -12,6 +12,7 @@
 //   这里创建一个子窗口挂上去，控件全部是它的子窗口。
 //==============================================================================
 #include "gui.h"
+#include "update.h"
 #include "crashguard.h"   // ap::crashLog：跟随疑似失效时落一条日志
 
 #include <windows.h>
@@ -19,14 +20,18 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <winhttp.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <string>
+#include <thread>
 #include <vector>
 
 #pragma comment(lib, "user32.lib")
@@ -34,6 +39,7 @@
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "winhttp.lib")
 
 // Win32 的鼠标按键掩码里【没有 Alt 位】——只有 MK_CONTROL / MK_SHIFT /
 // MK_LBUTTON 等，并不存在 MK_ALT（MSVC 会报 C2065 undeclared identifier）。
@@ -136,6 +142,7 @@ enum : int
     //    （MAKEINTRESOURCE(32651)）。同名枚举项会被宏展开成一串语法垃圾，
     //    MSVC 只报 "syntax error: missing '}' before '('"，很难看出是宏冲突。
     IDC_HELP_BTN,
+    IDC_UPDATE_BTN,
     IDC_BRAND = 1100,
     IDC_TIMER_UI = 1200
 };
@@ -153,9 +160,17 @@ const int kTimeSigCount = static_cast<int> (sizeof (kTimeSigs) / sizeof (kTimeSi
 
 // 拍号设置弹层里的按钮：kind 0 = 分子选项，1 = 分母选项，2 = 取消该小节的变化
 struct TsPopupBtn { RECT rc; int kind; int value; };
+struct UpPopupBtn { RECT rc {}; int action = 0; };   ///< 0 关闭 1 检测 2 下载 3 发布页
+enum
+{
+    kUpIdle = 0, kUpChecking = 1, kUpLatest = 2, kUpAvailable = 3,
+    kUpDownloading = 4, kUpDownloadFailed = 5, kUpInstalling = 6,
+    kUpInstallFailed = 7, kUpInstalled = 8
+};
+static const UINT WM_APP_UPDATE = WM_APP + 0x77;   ///< 后台更新线程 → 界面线程
 
 // 拍号条上的方块（波形区坐标）
-struct TsStripBox { RECT rc; int bar = 1; int beats = 4; int denom = 4; bool changed = false; };
+struct TsStripBox { RECT rc; int bar = 1; int beats = 4; int denom = 4; bool changed = false; double bpm = 120.0; bool bpmChanged = false; };
 
 // 候选拍号（与 macOS 端逐值一致）：分子取常用值，分母只留 2/4/8/16
 const int kTsBeatChoices[]  = { 2, 3, 4, 5, 6, 7, 9, 12 };
@@ -397,8 +412,38 @@ public:
     void applyTimeSigChange (int bar, int beats, int denom);
     /// 取消第 bar 小节处的拍号变化。
     void removeTimeSigChange (int bar);
+    /// 把「第 bar 小节起速度改为 bpm」写进后端（等于继承值时自动改为取消变化）。
+    void applyBpmChange (int bar, double bpm);
+    /// 取消第 bar 小节处的 BPM 变化。
+    void removeBpmChange (int bar);
+    /// 按该小节当前生效值刷新弹层里的拍号 / 速度显示。
+    void syncTsPopupFields (int bar);
     /// 弹层是否可见。
     bool tsPopupVisible () const { return m_tsPopupVisible; }
+    // ---- 检测更新 ----
+    void toggleUpdatePopup ();
+    void closeUpdatePopup ();
+    bool updatePopupVisible () const { return m_upPopupVisible; }
+    void paintUpdatePopup (HDC dc);
+    bool onUpdatePopupClick (int x, int y);
+    void layoutUpdatePopup ();
+    void checkUpdateAsync (bool silent);
+    void startDownloadAsync ();
+    void refreshUpdateButton ();
+    void onUpdateMessage (WPARAM wp, LPARAM lp);
+    HWND m_updateBtn = nullptr;
+    int  m_upState = kUpIdle;
+    bool m_upHasNew = false;
+    bool m_upPopupVisible = false;
+    bool m_upBusy = false;          ///< 检测 / 下载线程在跑
+    bool m_upAutoChecked = false;
+    DWORD m_createTick = 0;
+    std::string m_upVersion, m_upDetail, m_upAssetUrl, m_upAssetName, m_upSha, m_upHtmlUrl;
+    std::string m_upTag;
+    long long m_upSize = 0;
+    double m_upProgress = 0.0;
+    RECT m_upPopupBox = { 0, 0, 0, 0 };
+    std::vector<UpPopupBtn> m_upPopupBtns;
     /// 自绘弹层（由【主窗口】的 WM_PAINT 调用；dc 原点 = 主窗口客户区左上角）。
     void paintTimeSigPopup (HDC dc);
     /// 弹层上的鼠标按下 → 返回 true 表示已处理（含「点在面板外 = 关闭」）。
@@ -473,6 +518,8 @@ private:
     /// 把视野挪到 sec（播放头落在画面 25% 处）。用于「回到播放头」。
     void centerViewOn (double sec);
     void clampView ();
+    /// 视野左界 = min(0, 起始偏移)：负偏移时第 1 小节在音频 0 秒左侧，允许滚过去
+    double viewMinSec () const;
     void afterLoad ();
     /// ⭐ 视图重建后把后端里存的视野读回来（见实现处的说明）
     void restoreViewState ();
@@ -500,6 +547,9 @@ private:
     int  m_tsPopupBeats     = 4;
     int  m_tsPopupDenom     = 4;
     bool m_tsPopupHasChange = false;
+    double m_tsPopupBpm    = 120.0;    ///< 该小节生效的 BPM
+    bool m_tsPopupBpmHasChange = false; ///< 该小节有 BPM 变化
+    RECT m_tsPopupBpmBox = { 0, 0, 0, 0 }; ///< 速度数值框
     std::vector<TsPopupBtn> m_tsPopupBtns;   ///< 按钮矩形（绘制与命中测试共用同一份）
     RECT m_tsPopupBox = { 0, 0, 0, 0 };      ///< 弹层面板矩形
     HWND m_openBtn = nullptr, m_zoomOut = nullptr, m_zoomIn = nullptr, m_zoomFit = nullptr;
@@ -791,6 +841,7 @@ bool WinView::create (HWND parent, int w, int h)
     // 「？帮助」：唤出使用指南覆盖层。有用户反馈不知道怎么用，说明书必须能在
     // 界面上直接点开，不能只躺在安装目录的 readme 里。
     m_helpBtn   = mk (L"BUTTON", L"？帮助", BS_PUSHBUTTON, IDC_HELP_BTN);
+    m_updateBtn = mk (L"BUTTON", L"更新", BS_PUSHBUTTON, IDC_UPDATE_BTN);
     m_zoomOut   = mk (L"BUTTON", L"缩小", BS_PUSHBUTTON, IDC_ZOOM_OUT);
     m_zoomIn    = mk (L"BUTTON", L"放大", BS_PUSHBUTTON, IDC_ZOOM_IN);
     m_zoomFit   = mk (L"BUTTON", L"全览", BS_PUSHBUTTON, IDC_ZOOM_FIT);
@@ -872,6 +923,7 @@ bool WinView::create (HWND parent, int w, int h)
 
     layoutChildren ();
     ::SetTimer (m_hwnd, IDC_TIMER_UI, 50, nullptr);   // 20Hz
+    m_createTick = ::GetTickCount ();
     return true;
 }
 
@@ -1016,6 +1068,7 @@ void WinView::layoutChildren ()
     const int openW = px (90);
     movePx (m_openBtn, pw - pad - openW, px (6), openW, px (24));
     movePx (m_helpBtn, pw - pad - openW - px (6) - px (62), px (6), px (62), px (24));
+    movePx (m_updateBtn, pw - pad - openW - px (6) - px (62) - px (6) - px (46), px (6), px (46), px (24));
 
     // ---- 时间 / 缩放 / 回到播放头 ----
     // ⚠️ 底部区块里所有控件的 y 都必须写成「bottomTop + 偏移」，
@@ -1420,7 +1473,7 @@ void WinView::paintHelp (HDC dc)
         L"#2  填速度：先填 BPM 和拍号（如 120、4/4）。",
         L"     填好了网格小节线才对得上谱子的小节；",
         L"     留空 = 自动，跟着乐谱走。",
-        L"     谱子中途换拍号时，点波形顶部的拍号块改那一小节（选回原值即取消）。",
+        L"     谱子中途换拍号或变速时，点顶部拍号块改这一小节（选回原值即取消）。",
         L"",
         L"#3  对拍子：按住 Ctrl（或 Alt）在波形上左右拖网格，",
         L"     把「1」那条小节线拖到音乐的第一拍上（对准波形里的",
@@ -1504,14 +1557,16 @@ void WinView::rebuildBars (std::vector<ap::BarMark>& out) const
 
     std::vector<ap::TimeSigChange> changes;
     m_backend->getTimeSigChanges (changes);
+    std::vector<ap::TempoChange> bpmChanges;
+    m_backend->getBpmChanges (bpmChanges);
 
-    // 逐小节推进（拍号变化处每小节长度不同）—— 算法在 gui.h，三端共用同一份
+    // 逐小节推进（拍号 / BPM 变化处每小节长度不同）—— 算法在 gui.h，三端共用同一份
     ap::buildBars (m_viewStart, m_viewStart + m_viewSpan,
                    static_cast<double> (m_backend->offsetSec ()),
                    60.0 / static_cast<double> (bpm),
                    m_backend->gridBeatsPerBar (),
                    m_backend->gridBeatDenominator (),
-                   changes, out);
+                   changes, bpmChanges, out);
 }
 
 std::vector<TsStripBox> WinView::tsStripBoxes () const
@@ -1536,11 +1591,17 @@ std::vector<TsStripBox> WinView::tsStripBoxes () const
         const int x = secToX (m.startSec);
 
         TsStripBox b;
-        b.rc      = { x - w / 2, boxTop, x + w / 2, boxBot };
+        // 画面最左端的方块（例如负偏移时的第 1 小节）若一半露在画面外，往里挪到完整可见
+        int left = x - w / 2;
+        if (left < 0) left = 0;
+        if (left + w > m_waveW) left = std::max (0, m_waveW - w);
+        b.rc      = { left, boxTop, left + w, boxBot };
         b.bar     = m.bar;
         b.beats   = m.beats;
         b.denom   = m.denom;
         b.changed = m.changed;
+        b.bpm     = m.bpm;
+        b.bpmChanged = m.bpmChanged;
 
         if (b.rc.left < lastRight + px (kTsBoxGap))
             continue;                       // 挤不下 → 跳过（与 mac 端同一规则）
@@ -1581,6 +1642,17 @@ void WinView::drawTimeSigStrip (HDC dc, const std::vector<TsStripBox>& boxes)
         RECT tr = b.rc;
         ::DrawTextW (dc, label, -1, &tr,
                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        // BPM 变化点：方块右上角一个小圆点（独立于拍号变化的整块橙色）
+        if (b.bpmChanged)
+        {
+            const int d = std::max (2, px (4));
+            RECT dot = { b.rc.right - d - px (1), b.rc.top + px (1),
+                         b.rc.right - px (1), b.rc.top + px (1) + d };
+            HBRUSH db = ::CreateSolidBrush (b.changed ? RGB (31, 31, 31) : RGB (250, 173, 51));
+            ::FillRect (dc, &dot, db);
+            ::DeleteObject (db);
+        }
     }
 }
 
@@ -1611,7 +1683,18 @@ void WinView::openTimeSigPopup (int bar)
     if (!m_backend || !m_backend->hasAudio ())
         return;
 
-    // 该小节【实际生效】的拍号 = 「起小节 <= bar」的最后一条变化；没有就用全局默认
+    setHelp (false);                        // 别和指南叠在一起
+    m_tsPopupVisible = true;
+    syncTsPopupFields (bar);
+
+    showControls (false);                   // 层级不参与：藏掉所有控件，由主窗口整块自绘
+    ::SetFocus (m_hwnd);
+    ::InvalidateRect (m_hwnd, nullptr, TRUE);
+}
+
+// 按该小节当前生效值刷新弹层显示（拍号 + 速度各算各的）。
+void WinView::syncTsPopupFields (int bar)
+{
     int  beats = m_backend->gridBeatsPerBar ();
     int  denom = m_backend->gridBeatDenominator ();
     if (beats < 1) beats = 4;
@@ -1625,16 +1708,30 @@ void WinView::openTimeSigPopup (int bar)
         if (c.bar <= bar) { beats = c.beats; denom = c.denom; }
     }
 
-    setHelp (false);                        // 别和指南叠在一起
-    m_tsPopupVisible   = true;
-    m_tsPopupBar       = bar;
-    m_tsPopupBeats     = beats;
-    m_tsPopupDenom     = denom;
-    m_tsPopupHasChange = has;
+    // 全局 BPM 当作第 1 小节的初始速度；没有变化点就用它
+    float gbpm = m_backend->gridBPM ();
+    if (gbpm <= 0.0f)
+    {
+        const PlugView::Backend::HostTimeline tl = m_backend->hostTimeline ();
+        gbpm = tl.tempoValid ? tl.bpm : 120.0f;
+    }
+    if (gbpm <= 0.0f) gbpm = 120.0f;
+    double bpm = gbpm;
+    bool bpmHas = false;
+    std::vector<ap::TempoChange> bpmChanges;
+    m_backend->getBpmChanges (bpmChanges);
+    for (const ap::TempoChange& c : bpmChanges)
+    {
+        if (c.bar == bar) bpmHas = true;
+        if (c.bar <= bar) bpm = c.bpm;
+    }
 
-    showControls (false);                   // 层级不参与：藏掉所有控件，由主窗口整块自绘
-    ::SetFocus (m_hwnd);
-    ::InvalidateRect (m_hwnd, nullptr, TRUE);
+    m_tsPopupBar         = bar;
+    m_tsPopupBeats       = beats;
+    m_tsPopupDenom       = denom;
+    m_tsPopupHasChange   = has;
+    m_tsPopupBpm         = bpm;
+    m_tsPopupBpmHasChange = bpmHas;
 }
 
 void WinView::closeTimeSigPopup ()
@@ -1671,10 +1768,7 @@ void WinView::applyTimeSigChange (int bar, int beats, int denom)
     else
         m_backend->setTimeSigChange (bar, beats, denom);
 
-    m_tsPopupBeats     = beats;
-    m_tsPopupDenom     = denom;
-    m_tsPopupHasChange = !same;
-
+    syncTsPopupFields (bar);
     if (m_wave)
         ::InvalidateRect (m_wave, nullptr, FALSE);
     ::InvalidateRect (m_hwnd, nullptr, TRUE);
@@ -1685,20 +1779,57 @@ void WinView::removeTimeSigChange (int bar)
     if (!m_backend)
         return;
     m_backend->clearTimeSigChange (bar);
+    syncTsPopupFields (bar);
+    if (m_wave)
+        ::InvalidateRect (m_wave, nullptr, FALSE);
+    ::InvalidateRect (m_hwnd, nullptr, TRUE);
+}
 
-    int beats = m_backend->gridBeatsPerBar ();
-    int denom = m_backend->gridBeatDenominator ();
-    if (beats < 1) beats = 4;
-    if (denom < 1) denom = 4;
-    std::vector<ap::TimeSigChange> changes;
-    m_backend->getTimeSigChanges (changes);
-    for (const ap::TimeSigChange& c : changes)
-        if (c.bar <= bar) { beats = c.beats; denom = c.denom; }
+// 不含本小节自身变化时的继承 BPM（全局 BPM / 前一个变化点）。
+static double inheritedBpmFor (const std::vector<ap::TempoChange>& changes, int bar, double globalBpm)
+{
+    double b = globalBpm;
+    for (const ap::TempoChange& c : changes)
+        if (c.bar < bar) b = c.bpm;
+    return b;
+}
 
-    m_tsPopupBeats     = beats;
-    m_tsPopupDenom     = denom;
-    m_tsPopupHasChange = false;
+void WinView::applyBpmChange (int bar, double bpm)
+{
+    if (!m_backend)
+        return;
+    if (bpm < 20.0)  bpm = 20.0;
+    if (bpm > 400.0) bpm = 400.0;
+    bpm = std::floor (bpm + 0.5);
 
+    std::vector<ap::TempoChange> bpmChanges;
+    m_backend->getBpmChanges (bpmChanges);
+    float gbpm = m_backend->gridBPM ();
+    if (gbpm <= 0.0f)
+    {
+        const PlugView::Backend::HostTimeline tl = m_backend->hostTimeline ();
+        gbpm = tl.tempoValid ? tl.bpm : 120.0f;
+    }
+    if (gbpm <= 0.0f) gbpm = 120.0f;
+    const double inh = std::floor (inheritedBpmFor (bpmChanges, bar, gbpm) + 0.5);
+
+    if (std::fabs (bpm - inh) < 0.5)
+        m_backend->clearBpmChange (bar);    // 改回继承值 → 等于取消
+    else
+        m_backend->setBpmChange (bar, bpm);
+
+    syncTsPopupFields (bar);
+    if (m_wave)
+        ::InvalidateRect (m_wave, nullptr, FALSE);
+    ::InvalidateRect (m_hwnd, nullptr, TRUE);
+}
+
+void WinView::removeBpmChange (int bar)
+{
+    if (!m_backend)
+        return;
+    m_backend->clearBpmChange (bar);
+    syncTsPopupFields (bar);
     if (m_wave)
         ::InvalidateRect (m_wave, nullptr, FALSE);
     ::InvalidateRect (m_hwnd, nullptr, TRUE);
@@ -1713,11 +1844,16 @@ void WinView::layoutTsPopup ()
 
     const int padX = px (14), btnW = px (34), btnH = px (22), gap = px (5);
     const int labelW = px (34), headH = px (30), rowH = px (30), removeH = px (22);
+    const int hintH = px (18);
 
     const int row1W = labelW + px (6) + kTsBeatChoiceCount  * (btnW + gap) - gap;
     const int row2W = labelW + px (6) + kTsDenomChoiceCount * (btnW + gap) - gap;
-    const int boxW  = std::max (row1W, row2W) + padX * 2;
-    const int boxH  = headH + rowH * 2 + (m_tsPopupHasChange ? px (26) : 0) + px (14);
+    const int bpmBoxW = px (52);
+    const int row3W = labelW + px (6) + btnW + gap + bpmBoxW + gap + btnW;
+    const int boxW  = std::max (std::max (row1W, row2W), row3W) + padX * 2;
+    const int cancelCount = (m_tsPopupHasChange ? 1 : 0) + (m_tsPopupBpmHasChange ? 1 : 0);
+    const int cancelH = cancelCount > 0 ? px (26) : 0;
+    const int boxH  = headH + rowH * 3 + hintH + cancelH + px (10);
 
     // ⚠️ RECT 的成员是 LONG，不是 int —— 与 int 混用会让 std::max 推导不出模板
     //    参数（MSVC 报 C2672「no matching overloaded function found」）。显式转回 int。
@@ -1748,14 +1884,55 @@ void WinView::layoutTsPopup ()
         m_tsPopupBtns.push_back (b);
         x += btnW + gap;
     }
-    if (m_tsPopupHasChange)
+
+    // 第三排：速度 [−] [数值框] [＋]
+    y += rowH;
+    x = startX;
     {
-        y += rowH;
         TsPopupBtn b {};
-        b.rc    = { m_tsPopupBox.left + padX, y, m_tsPopupBox.right - padX, y + removeH };
-        b.kind  = 2;
+        b.rc = { x, y, x + btnW, y + btnH };
+        b.kind = 2;
         b.value = 0;
         m_tsPopupBtns.push_back (b);
+        x += btnW + gap;
+
+        m_tsPopupBpmBox = { x, y, x + bpmBoxW, y + btnH };
+        x += bpmBoxW + gap;
+
+        TsPopupBtn p {};
+        p.rc = { x, y, x + btnW, y + btnH };
+        p.kind = 3;
+        p.value = 0;
+        m_tsPopupBtns.push_back (p);
+    }
+
+    y += rowH;
+    y += hintH;
+    if (cancelCount > 0)
+    {
+        const int totalW = static_cast<int> (m_tsPopupBox.right - m_tsPopupBox.left) - padX * 2;
+        if (cancelCount == 1)
+        {
+            TsPopupBtn b {};
+            b.rc    = { m_tsPopupBox.left + padX, y, m_tsPopupBox.left + padX + totalW, y + removeH };
+            b.kind  = m_tsPopupHasChange ? 4 : 5;
+            b.value = 0;
+            m_tsPopupBtns.push_back (b);
+        }
+        else
+        {
+            const int w = (totalW - gap) / 2;
+            TsPopupBtn b1 {};
+            b1.rc    = { m_tsPopupBox.left + padX, y, m_tsPopupBox.left + padX + w, y + removeH };
+            b1.kind  = 4;
+            b1.value = 0;
+            m_tsPopupBtns.push_back (b1);
+            TsPopupBtn b2 {};
+            b2.rc    = { m_tsPopupBox.left + padX + w + gap, y, m_tsPopupBox.left + padX + totalW, y + removeH };
+            b2.kind  = 5;
+            b2.value = 0;
+            m_tsPopupBtns.push_back (b2);
+        }
     }
 }
 
@@ -1784,7 +1961,7 @@ void WinView::paintTimeSigPopup (HDC dc)
     ::SelectObject (dc, m_font);
     ::SetTextColor (dc, RGB (250, 184, 77));
     wchar_t title[64];
-    std::swprintf (title, 64, L"第 %d 小节  拍号", m_tsPopupBar);
+    std::swprintf (title, 64, L"第 %d 小节  拍号 / 速度", m_tsPopupBar);
     ::TextOutW (dc, m_tsPopupBox.left + px (14), m_tsPopupBox.top + px (8), title,
                 static_cast<int> (std::wcslen (title)));
 
@@ -1792,13 +1969,41 @@ void WinView::paintTimeSigPopup (HDC dc)
     ::SetTextColor (dc, RGB (158, 158, 158));
     ::TextOutW (dc, m_tsPopupBox.left + px (14), m_tsPopupBox.top + px (34), L"分子", 2);
     ::TextOutW (dc, m_tsPopupBox.left + px (14), m_tsPopupBox.top + px (64), L"分母", 2);
+    ::TextOutW (dc, m_tsPopupBox.left + px (14), m_tsPopupBox.top + px (94), L"速度", 2);
+
+    // 速度数值框（该小节生效的 BPM）
+    {
+        const bool chg = m_tsPopupBpmHasChange;
+        HBRUSH bb = ::CreateSolidBrush (chg ? RGB (72, 51, 26) : RGB (56, 56, 56));
+        ::FillRect (dc, &m_tsPopupBpmBox, bb);
+        ::DeleteObject (bb);
+        HBRUSH eb = ::CreateSolidBrush (chg ? RGB (250, 173, 51) : RGB (102, 102, 102));
+        ::FrameRect (dc, &m_tsPopupBpmBox, eb);
+        ::DeleteObject (eb);
+
+        ::SelectObject (dc, m_fontSmall);
+        ::SetTextColor (dc, RGB (235, 235, 235));
+        RECT tr = m_tsPopupBpmBox;
+        wchar_t val[32];
+        std::swprintf (val, 32, L"%d", static_cast<int> (m_tsPopupBpm + 0.5));
+        ::DrawTextW (dc, val, -1, &tr,
+                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    // 底部提示
+    ::SetTextColor (dc, RGB (122, 122, 122));
+    const int hintY = static_cast<int> (m_tsPopupBox.top) + px (30) + px (30) * 3 + px (4);
+    const wchar_t* hint = L"速度从本小节起生效；点 - / + 调整，按住 Shift 一次 5";
+    ::TextOutW (dc, m_tsPopupBox.left + px (14), hintY, hint,
+                static_cast<int> (std::wcslen (hint)));
 
     for (const TsPopupBtn& b : m_tsPopupBtns)
     {
         const bool sel = (b.kind == 0 && b.value == m_tsPopupBeats)
                       || (b.kind == 1 && b.value == m_tsPopupDenom);
+        const bool isCancel = (b.kind == 4 || b.kind == 5);
         COLORREF fill, text;
-        if (b.kind == 2)      { fill = RGB (107, 51, 51); text = RGB (235, 235, 235); }
+        if (isCancel)         { fill = RGB (107, 51, 51); text = RGB (235, 235, 235); }
         else if (sel)         { fill = RGB (250, 173, 51); text = RGB (26, 26, 26); }
         else                  { fill = RGB (82, 82, 82);   text = RGB (235, 235, 235); }
 
@@ -1809,9 +2014,19 @@ void WinView::paintTimeSigPopup (HDC dc)
         ::SelectObject (dc, m_fontSmall);
         ::SetTextColor (dc, text);
         RECT tr = b.rc;
-        if (b.kind == 2)
+        if (b.kind == 4)
         {
-            ::DrawTextW (dc, L"取消该小节的变化", -1, &tr,
+            ::DrawTextW (dc, L"取消拍号变化", -1, &tr,
+                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        else if (b.kind == 5)
+        {
+            ::DrawTextW (dc, L"取消速度变化", -1, &tr,
+                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        else if (b.kind == 2 || b.kind == 3)
+        {
+            ::DrawTextW (dc, (b.kind == 3) ? L"+" : L"-", -1, &tr,
                          DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
         else
@@ -1841,13 +2056,593 @@ bool WinView::onTimeSigPopupClick (int x, int y)
             applyTimeSigChange (m_tsPopupBar, b.value, m_tsPopupDenom);
         else if (b.kind == 1)
             applyTimeSigChange (m_tsPopupBar, m_tsPopupBeats, b.value);
-        else
+        else if (b.kind == 2 || b.kind == 3)
+        {
+            const double step = (::GetKeyState (VK_SHIFT) & 0x8000) ? 5.0 : 1.0;
+            applyBpmChange (m_tsPopupBar, m_tsPopupBpm + (b.kind == 3 ? step : -step));
+        }
+        else if (b.kind == 4)
             removeTimeSigChange (m_tsPopupBar);
+        else
+            removeBpmChange (m_tsPopupBar);
         return true;
     }
 
     closeTimeSigPopup ();       // 点面板外 = 关闭
     return true;
+}
+
+//------------------------------------------------------------------------------
+// 检测更新（WinHTTP；网络与安装都在后台线程，结果用 PostMessage 送回界面线程）
+//
+// WM_APP_UPDATE:
+//   wParam = 1  → lp = new std::string（Release JSON，空串 = 失败）
+//   wParam = 2  → lp = new std::wstring（下载好的安装包路径；nullptr = 失败）
+//   wParam = 100..199 → 下载进度（百分数 = wParam - 100）
+//   wParam = 4  → lp = new std::string（安装调度结果 / 失败原因，UTF-8）
+//------------------------------------------------------------------------------
+namespace {
+
+std::wstring widenUtf8 (const std::string& s)
+{
+    if (s.empty ()) return std::wstring ();
+    const int n = ::MultiByteToWideChar (CP_UTF8, 0, s.data (), (int) s.size (), nullptr, 0);
+    std::wstring w ((size_t) n, L'\0');
+    ::MultiByteToWideChar (CP_UTF8, 0, s.data (), (int) s.size (), &w[0], n);
+    return w;
+}
+
+std::string narrowUtf8 (const std::wstring& w)
+{
+    if (w.empty ()) return std::string ();
+    const int n = ::WideCharToMultiByte (CP_UTF8, 0, w.data (), (int) w.size (), nullptr, 0, nullptr, nullptr);
+    std::string s ((size_t) n, '\0');
+    ::WideCharToMultiByte (CP_UTF8, 0, w.data (), (int) w.size (), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+bool splitHttpsUrl (const std::wstring& url, std::wstring& host, std::wstring& path)
+{
+    const std::wstring pre = L"https://";
+    if (url.compare (0, pre.size (), pre) != 0) return false;
+    const size_t slash = url.find (L'/', pre.size ());
+    if (slash == std::wstring::npos) { host = url.substr (pre.size ()); path = L"/"; }
+    else { host = url.substr (pre.size (), slash - pre.size ()); path = url.substr (slash); }
+    return !host.empty ();
+}
+
+HINTERNET openWinHttpRequest (const std::string& urlUtf8, const wchar_t* method, HINTERNET& sesOut,
+                              HINTERNET& conOut)
+{
+    std::wstring host, path;
+    if (!splitHttpsUrl (widenUtf8 (urlUtf8), host, path)) return nullptr;
+    HINTERNET ses = ::WinHttpOpen (L"DaweiDrumScore-Updater", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses)
+        ses = ::WinHttpOpen (L"DaweiDrumScore-Updater", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) return nullptr;
+    ::WinHttpSetTimeouts (ses, 8000, 8000, 8000, 15000);
+    HINTERNET con = ::WinHttpConnect (ses, host.c_str (), INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!con) { ::WinHttpCloseHandle (ses); return nullptr; }
+    HINTERNET req = ::WinHttpOpenRequest (con, method, path.c_str (), nullptr,
+                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                          WINHTTP_FLAG_SECURE);
+    if (!req) { ::WinHttpCloseHandle (con); ::WinHttpCloseHandle (ses); return nullptr; }
+    sesOut = ses;
+    conOut = con;
+    return req;
+}
+
+bool winHttpGet (const std::string& url, std::string& out)
+{
+    HINTERNET ses = nullptr, con = nullptr;
+    HINTERNET req = openWinHttpRequest (url, L"GET", ses, con);
+    if (!req) return false;
+    ::WinHttpAddRequestHeaders (req, L"Accept: application/vnd.github+json", (DWORD) -1L,
+                                WINHTTP_ADDREQ_FLAG_ADD);
+    bool ok = ::WinHttpSendRequest (req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
+           && ::WinHttpReceiveResponse (req, nullptr);
+    DWORD status = 0, slen = sizeof status;
+    if (ok)
+        ok = ::WinHttpQueryHeaders (req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX);
+    ok = ok && status >= 200 && status < 300;
+    if (ok)
+    {
+        DWORD avail = 0;
+        while (::WinHttpQueryDataAvailable (req, &avail) && avail > 0)
+        {
+            std::string chunk (avail, '\0');
+            DWORD got = 0;
+            if (!::WinHttpReadData (req, &chunk[0], avail, &got) || got == 0) break;
+            out.append (chunk.data (), got);
+        }
+    }
+    ::WinHttpCloseHandle (req);
+    ::WinHttpCloseHandle (con);
+    ::WinHttpCloseHandle (ses);
+    return ok;
+}
+
+// 下载到文件；进度用 PostMessage(hwnd, WM_APP_UPDATE, 100+pct, 0) 回报。
+bool winHttpDownload (const std::string& url, const std::wstring& dest, HWND hwnd)
+{
+    HINTERNET ses = nullptr, con = nullptr;
+    HINTERNET req = openWinHttpRequest (url, L"GET", ses, con);
+    if (!req) return false;
+    bool ok = ::WinHttpSendRequest (req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
+           && ::WinHttpReceiveResponse (req, nullptr);
+    DWORD status = 0, slen = sizeof status;
+    if (ok)
+        ok = ::WinHttpQueryHeaders (req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX);
+    ok = ok && status >= 200 && status < 300;
+    FILE* f = ok ? ::_wfopen (dest.c_str (), L"wb") : nullptr;
+    if (!f) ok = false;
+    if (ok)
+    {
+        long long total = 0, gotTotal = 0;
+        wchar_t clen[32] = {0};
+        DWORD clSize = sizeof (clen);
+        if (::WinHttpQueryHeaders (req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                                   clen, &clSize, WINHTTP_NO_HEADER_INDEX))
+            total = ::_wtoi64 (clen);
+        DWORD avail = 0;
+        int lastPct = -1;
+        while (ok && ::WinHttpQueryDataAvailable (req, &avail) && avail > 0)
+        {
+            std::string chunk (avail, '\0');
+            DWORD got = 0;
+            if (!::WinHttpReadData (req, &chunk[0], avail, &got) || got == 0) { ok = false; break; }
+            if (std::fwrite (chunk.data (), 1, got, f) != got) { ok = false; break; }
+            gotTotal += got;
+            if (total > 0)
+            {
+                const int pct = (int) (gotTotal * 100 / total);
+                if (pct != lastPct) { lastPct = pct; ::PostMessageW (hwnd, WM_APP_UPDATE, 100 + pct, 0); }
+            }
+        }
+        std::fclose (f);
+        if (ok && total > 0 && gotTotal != total) ok = false;   // 不完整的下载不算成功
+    }
+    ::WinHttpCloseHandle (req);
+    ::WinHttpCloseHandle (con);
+    ::WinHttpCloseHandle (ses);
+    return ok;
+}
+
+// 从自身 DLL 的路径推出插件 bundle 目录（...\X.vst3）。
+std::wstring currentBundleDir ()
+{
+    HMODULE hm = nullptr;
+    if (!::GetModuleHandleExW (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                               | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR> (&splitHttpsUrl), &hm))
+        return std::wstring ();
+    wchar_t path[MAX_PATH] = {0};
+    if (!::GetModuleFileNameW (hm, path, MAX_PATH)) return std::wstring ();
+    std::wstring p = path;
+    for (int i = 0; i < 3; ++i)   // dll → x86_64-win → Contents → X.vst3
+    {
+        const size_t pos = p.find_last_of (L'\\');
+        if (pos == std::wstring::npos) return std::wstring ();
+        p.erase (pos);
+    }
+    return p;
+}
+
+std::wstring localAppDataDir ()
+{
+    wchar_t* p = nullptr;
+    if (::SHGetKnownFolderPath (FOLDERID_LocalAppData, 0, nullptr, &p) == S_OK && p)
+    {
+        std::wstring s = p;
+        ::CoTaskMemFree (p);
+        return s;
+    }
+    return std::wstring ();
+}
+
+} // namespace
+
+void WinView::refreshUpdateButton ()
+{
+    if (!m_updateBtn) return;
+    ::SetWindowTextW (m_updateBtn, m_upHasNew ? L"● 更新" : L"更新");
+}
+
+void WinView::layoutUpdatePopup ()
+{
+    m_upPopupBtns.clear ();
+    RECT client = {};
+    ::GetClientRect (m_hwnd, &client);
+
+    std::wstring title, detail;
+    std::vector<std::wstring> lines;
+    std::vector<int> actions;
+    switch (m_upState)
+    {
+        case kUpChecking:
+            title = L"检查更新"; lines = { L"正在连接 GitHub 查看最新版本…" }; actions = { 3 };
+            break;
+        case kUpLatest:
+            title = L"已是最新版本";
+            lines = { (L"当前版本 v" + widenUtf8 (ap::kPluginVersion)), L"已是最新版本" }; actions = { 1, 3 };
+            break;
+        case kUpAvailable:
+            title = L"发现新版本 v" + widenUtf8 (m_upVersion);
+            lines = { (L"当前版本 v" + widenUtf8 (ap::kPluginVersion)),
+                      L"新版本 v" + widenUtf8 (m_upVersion) };
+            lines.push_back (L"下载完成后自动更新；失败会自动恢复原版本");
+            actions = { 2, 3 };
+            break;
+        case kUpDownloading:
+        {
+            title = L"正在下载 v" + widenUtf8 (m_upVersion);
+            wchar_t b[64]; std::swprintf (b, 64, L"已下载 %d%%", (int) (m_upProgress * 100.0 + 0.5));
+            lines = { b }; actions = { };
+            break;
+        }
+        case kUpDownloadFailed:
+            title = L"下载失败";
+            lines = { widenUtf8 (m_upDetail.empty () ? "下载失败" : m_upDetail),
+                      L"可以重试，或打开发布页手动下载" };
+            actions = { 2, 3 };
+            break;
+        case kUpInstalling:
+            title = L"正在安装更新";
+            lines = { L"正在准备安装文件…" }; actions = { };
+            break;
+        case kUpInstallFailed:
+            title = L"更新失败";
+            lines = { widenUtf8 (m_upDetail.empty () ? "更新失败" : m_upDetail),
+                      L"当前版本仍可正常使用；也可打开发布页手动下载" };
+            actions = { 3 };
+            break;
+        case kUpInstalled:
+            title = L"更新已就绪";
+            lines = { L"已下载 v" + widenUtf8 (m_upVersion) + L" 的更新包",
+                      L"关闭 MuseScore 后会自动安装（届时可能提示管理员授权）",
+                      L"下次启动 MuseScore 即为新版本" };
+            actions = { 0, 3 };
+            break;
+        default:
+            title = L"检查更新";
+            if (!m_upDetail.empty ()) lines.push_back (widenUtf8 (m_upDetail));
+            lines.push_back ((L"当前版本 v" + widenUtf8 (ap::kPluginVersion)));
+            lines.push_back (L"点「检测更新」查看是否有新版本");
+            actions = { 1, 3 };
+            break;
+    }
+
+    const int padX = px (16), lineH = px (20), titleH = px (32), btnH = px (26), btnW = px (96), gap = px (8);
+    int contentW = px (320);
+    for (const std::wstring& l : lines)
+        contentW = std::max (contentW, (int) l.size () * px (13) + px (8));
+    const int nBtn = (int) actions.size ();
+    if (nBtn > 0)
+        contentW = std::max (contentW, nBtn * btnW + (nBtn - 1) * gap);
+    const int boxW = contentW + padX * 2;
+    const int boxH = titleH + (int) lines.size () * lineH + (nBtn > 0 ? px (28) + btnH : 0) + px (16);
+
+    const int boxX = std::max (0, static_cast<int> ((client.right  - boxW) / 2));
+    const int boxY = std::max (0, static_cast<int> ((client.bottom - boxH) / 2));
+    m_upPopupBox = { boxX, boxY, boxX + boxW, boxY + boxH };
+
+    if (nBtn > 0)
+    {
+        const int totalW = nBtn * btnW + (nBtn - 1) * gap;
+        int x = static_cast<int> (m_upPopupBox.left) + (boxW - totalW) / 2;
+        const int y = static_cast<int> (m_upPopupBox.bottom) - px (16) - btnH;
+        for (int a : actions)
+        {
+            UpPopupBtn b; b.rc = { x, y, x + btnW, y + btnH }; b.action = a;
+            m_upPopupBtns.push_back (b);
+            x += btnW + gap;
+        }
+    }
+}
+
+void WinView::paintUpdatePopup (HDC dc)
+{
+    layoutUpdatePopup ();
+    RECT client = {};
+    ::GetClientRect (m_hwnd, &client);
+    HBRUSH bd = ::CreateSolidBrush (RGB (44, 46, 52));
+    ::FillRect (dc, &client, bd);
+    ::DeleteObject (bd);
+    HBRUSH boxBg = ::CreateSolidBrush (RGB (41, 41, 44));
+    ::FillRect (dc, &m_upPopupBox, boxBg);
+    ::DeleteObject (boxBg);
+    HBRUSH border = ::CreateSolidBrush (RGB (132, 132, 140));
+    ::FrameRect (dc, &m_upPopupBox, border);
+    ::DeleteObject (border);
+
+    // 重新算一遍文本（与 layoutUpdatePopup 同步）
+    std::wstring title;
+    std::vector<std::wstring> lines;
+    switch (m_upState)
+    {
+        case kUpChecking:        title = L"检查更新"; lines = { L"正在连接 GitHub 查看最新版本…" }; break;
+        case kUpLatest:          title = L"已是最新版本"; lines = { (L"当前版本 v" + widenUtf8 (ap::kPluginVersion)), L"已是最新版本" }; break;
+        case kUpAvailable:       title = L"发现新版本 v" + widenUtf8 (m_upVersion);
+                                 lines = { (L"当前版本 v" + widenUtf8 (ap::kPluginVersion)), L"新版本 v" + widenUtf8 (m_upVersion),
+                                           L"下载完成后自动更新；失败会自动恢复原版本" }; break;
+        case kUpDownloading:     { title = L"正在下载 v" + widenUtf8 (m_upVersion);
+                                   wchar_t b[64]; std::swprintf (b, 64, L"已下载 %d%%", (int) (m_upProgress * 100.0 + 0.5));
+                                   lines = { b }; break; }
+        case kUpDownloadFailed:  title = L"下载失败";
+                                 lines = { widenUtf8 (m_upDetail.empty () ? "下载失败" : m_upDetail), L"可以重试，或打开发布页手动下载" }; break;
+        case kUpInstalling:      title = L"正在安装更新"; lines = { L"正在准备安装文件…" }; break;
+        case kUpInstallFailed:   title = L"更新失败";
+                                 lines = { widenUtf8 (m_upDetail.empty () ? "更新失败" : m_upDetail), L"当前版本仍可正常使用；也可打开发布页手动下载" }; break;
+        case kUpInstalled:       title = L"更新已就绪";
+                                 lines = { L"已下载 v" + widenUtf8 (m_upVersion) + L" 的更新包",
+                                           L"关闭 MuseScore 后会自动安装（届时可能提示管理员授权）",
+                                           L"下次启动 MuseScore 即为新版本" }; break;
+        default:                 title = L"检查更新"; lines = { (L"当前版本 v" + widenUtf8 (ap::kPluginVersion)), L"点「检测更新」查看是否有新版本" }; break;
+    }
+
+    ::SetBkMode (dc, TRANSPARENT);
+    ::SelectObject (dc, m_font);
+    ::SetTextColor (dc, RGB (250, 184, 77));
+    ::TextOutW (dc, m_upPopupBox.left + px (16), m_upPopupBox.top + px (8),
+                title.c_str (), (int) title.size ());
+    ::SelectObject (dc, m_fontSmall);
+    ::SetTextColor (dc, RGB (220, 220, 220));
+    int y = static_cast<int> (m_upPopupBox.top) + px (32);
+    for (const std::wstring& l : lines)
+    {
+        ::TextOutW (dc, m_upPopupBox.left + px (16), y, l.c_str (), (int) l.size ());
+        y += px (20);
+    }
+
+    for (const UpPopupBtn& b : m_upPopupBtns)
+    {
+        HBRUSH br = ::CreateSolidBrush (RGB (82, 82, 82));
+        ::FillRect (dc, &b.rc, br);
+        ::DeleteObject (br);
+        const wchar_t* label = (b.action == 1) ? L"检测更新"
+                             : (b.action == 2) ? L"下载更新"
+                             : (b.action == 3) ? L"打开发布页" : L"关闭";
+        RECT tr = b.rc;
+        ::SetTextColor (dc, RGB (235, 235, 235));
+        ::DrawTextW (dc, label, -1, &tr,
+                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+}
+
+bool WinView::onUpdatePopupClick (int x, int y)
+{
+    if (!m_upPopupVisible) return false;
+    layoutUpdatePopup ();
+    for (const UpPopupBtn& b : m_upPopupBtns)
+    {
+        RECT hit = b.rc;
+        ::InflateRect (&hit, px (2), px (2));
+        if (x < hit.left || x >= hit.right || y < hit.top || y >= hit.bottom) continue;
+
+        if (b.action == 1) { checkUpdateAsync (false); ::InvalidateRect (m_hwnd, nullptr, TRUE); }
+        else if (b.action == 2) { startDownloadAsync (); ::InvalidateRect (m_hwnd, nullptr, TRUE); }
+        else if (b.action == 3)
+        {
+            ::ShellExecuteW (nullptr, L"open",
+                             widenUtf8 (ap::update::kReleasesPageUrl).c_str (), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        else
+            closeUpdatePopup ();
+        return true;
+    }
+    // 下载 / 安装中不许点外面关掉
+    if (m_upState != kUpDownloading && m_upState != kUpInstalling)
+        closeUpdatePopup ();
+    return true;
+}
+
+void WinView::toggleUpdatePopup ()
+{
+    if (m_upPopupVisible) { closeUpdatePopup (); return; }
+    setHelp (false);
+    if (m_tsPopupVisible) closeTimeSigPopup ();
+    m_upPopupVisible = true;
+    showControls (false);
+    ::SetFocus (m_hwnd);
+    checkUpdateAsync (false);
+    ::InvalidateRect (m_hwnd, nullptr, TRUE);
+}
+
+void WinView::closeUpdatePopup ()
+{
+    if (!m_upPopupVisible) return;
+    m_upPopupVisible = false;
+    m_upPopupBtns.clear ();
+    showControls (true);
+    if (m_wave) ::InvalidateRect (m_wave, nullptr, TRUE);
+    ::InvalidateRect (m_hwnd, nullptr, TRUE);
+}
+
+void WinView::checkUpdateAsync (bool silent)
+{
+    if (m_upBusy || !m_hwnd) return;
+    m_upBusy = true;
+    m_upState = kUpChecking;
+    if (!silent) m_upDetail.clear ();
+    refreshUpdateButton ();
+
+    HWND hwnd = m_hwnd;
+    std::thread ([hwnd] ()
+    {
+        std::string body;
+        const bool ok = winHttpGet (ap::update::kLatestApiUrl, body);
+        ap::update::Release rel;
+        if (!ok || !ap::update::parseLatestRelease (body, rel))
+        {
+            // API 不可用（被墙 / 限流）：跟 releases/latest 的重定向读 tag
+            std::string head;
+            const bool ok2 = winHttpGet (std::string (ap::update::kLatestRedirectUrl), head);
+            // 上面的 GET 会拿到整个 releases 页面（重定向后）；用 tag 兜底由调用侧解析：
+            // 简单起见：从重定向后的最终路径取 tag —— WinHTTP 不直接暴露最终 URL，
+            // 这里退而求其次：GET 失败也把失败上报，界面提示可打开发布页。
+            (void) ok2;
+            body.clear ();
+        }
+        ::PostMessageW (hwnd, WM_APP_UPDATE, 1, reinterpret_cast<LPARAM> (new std::string (body)));
+    }).detach ();
+}
+
+void WinView::startDownloadAsync ()
+{
+    if (m_upBusy || !m_hwnd) return;
+    if (m_upState != kUpAvailable && m_upState != kUpDownloadFailed) return;
+    m_upBusy = true;
+    m_upState = kUpDownloading;
+    m_upProgress = 0.0;
+    ::InvalidateRect (m_hwnd, nullptr, TRUE);
+
+    HWND hwnd = m_hwnd;
+    const std::string url = m_upAssetUrl;
+    const std::string sha = m_upSha;
+    const std::wstring dir = localAppDataDir () + L"\\DaweiDrumScore\\update";
+    ::CreateDirectoryW ((localAppDataDir () + L"\\DaweiDrumScore").c_str (), nullptr);
+    ::CreateDirectoryW (dir.c_str (), nullptr);
+    const std::wstring dest = dir + L"\\setup.exe";
+
+    std::thread ([hwnd, url, sha, dest, dir] ()
+    {
+        bool ok = false;
+        for (const std::string& c : ap::update::downloadCandidates (url))
+        {
+            if (winHttpDownload (c, dest, hwnd)) { ok = true; break; }
+        }
+        if (ok && !sha.empty ())
+        {
+            // 校验 SHA-256
+            FILE* f = ::_wfopen (dest.c_str (), L"rb");
+            ap::update::Sha256 h;
+            if (f)
+            {
+                char buf[65536]; size_t n;
+                while ((n = std::fread (buf, 1, sizeof buf, f)) > 0) h.update (buf, n);
+                std::fclose (f);
+                std::string got = h.finalHex ();
+                std::string want = sha;
+                for (char& ch : got) ch = (char) std::tolower ((unsigned char) ch);
+                for (char& ch : want) ch = (char) std::tolower ((unsigned char) ch);
+                ok = (got == want);
+            }
+            else ok = false;
+            if (!ok) ::DeleteFileW (dest.c_str ());
+        }
+        if (!ok)
+        {
+            ::PostMessageW (hwnd, WM_APP_UPDATE, 2, 0);
+            return;
+        }
+        // 写「等 MuseScore 退出 → 备份 → 静默安装 → 失败回滚」批处理
+        const std::wstring bundle = currentBundleDir ();
+        const std::wstring backup = dir + L"\\backup.vst3";
+        const std::wstring bat = dir + L"\\install_update.bat";
+        FILE* bf = ::_wfopen (bat.c_str (), L"wb");
+        if (bf)
+        {
+            // 路径都是 ASCII（Program Files\Common Files\VST3\DaweiDrumScore.vst3）
+            std::wstring script;
+            script += L"@echo off\r\nsetlocal\r\n";
+            script += L"for /L %%i in (1,1,3600) do (\r\n";
+            script += L"  tasklist /FI \"IMAGENAME eq MuseScore4.exe\" 2>nul | find /I \"MuseScore4.exe\" >nul && (timeout /t 1 /nobreak >nul & goto :wait)\r\n";
+            script += L"  tasklist /FI \"IMAGENAME eq MuseScore.exe\" 2>nul | find /I \"MuseScore.exe\" >nul && (timeout /t 1 /nobreak >nul & goto :wait)\r\n";
+            script += L"  goto :go\r\n):wait\r\n:go\r\n";
+            script += L"robocopy \"" + bundle + L"\" \"" + backup + L"\" /MIR /NFL /NDL /NJH /NJS >nul\r\n";
+            script += L"powershell -NoProfile -Command \"$p = Start-Process -FilePath '" + dest
+                   + L"' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Verb RunAs -Wait -PassThru; exit $p.ExitCode\"\r\n";
+            script += L"if errorlevel 1 (\r\n";
+            script += L"  robocopy \"" + backup + L"\" \"" + bundle + L"\" /MIR /NFL /NDL /NJH /NJS >nul\r\n";
+            script += L"  rmdir /S /Q \"" + backup + L"\" >nul 2>nul\r\n";
+            script += L") else (\r\n  rmdir /S /Q \"" + backup + L"\" >nul 2>nul\r\n)\r\n";
+            script += L"del /Q \"" + bat + L"\" >nul 2>nul\r\n";
+            const std::string narrow = narrowUtf8 (script);
+            std::fwrite (narrow.data (), 1, narrow.size (), bf);
+            std::fclose (bf);
+        }
+        ::PostMessageW (hwnd, WM_APP_UPDATE, 2, reinterpret_cast<LPARAM> (new std::wstring (dest)));
+    }).detach ();
+}
+
+void WinView::onUpdateMessage (WPARAM wp, LPARAM lp)
+{
+    if (wp == 1)
+    {
+        std::string* s = reinterpret_cast<std::string*> (lp);
+        const std::string body = s ? *s : std::string ();
+        delete s;
+        m_upBusy = false;
+        ap::update::Release rel;
+        if (!body.empty () && ap::update::parseLatestRelease (body, rel))
+        {
+            if (ap::update::isNewerVersion (rel.version, ap::kPluginVersion))
+            {
+                m_upState = kUpAvailable;
+                m_upHasNew = true;
+                m_upVersion = rel.version;
+                m_upHtmlUrl = rel.htmlUrl;
+                ap::update::Asset a;
+                if (ap::update::pickUpdateAsset (rel.assets, rel.tag, ap::update::kWindows, a))
+                {
+                    m_upAssetUrl = a.url; m_upAssetName = a.name; m_upSha = a.sha256; m_upSize = a.size;
+                }
+                else
+                {
+                    bool ok = false;
+                    m_upAssetName = ap::update::expectedAssetName (rel.tag, ap::update::kWindows, ok);
+                    m_upAssetUrl = "https://github.com/" + std::string (ap::update::kRepoSlug)
+                                 + "/releases/download/" + rel.tag + "/" + m_upAssetName;
+                    m_upSha.clear ();
+                }
+            }
+            else
+            {
+                m_upState = kUpLatest;
+                m_upHasNew = false;
+            }
+        }
+        else
+        {
+            m_upState = kUpIdle;
+            m_upHasNew = false;
+            m_upDetail = "检查更新失败（网络不可用或版本库不可达）";
+        }
+        refreshUpdateButton ();
+        if (m_upPopupVisible) ::InvalidateRect (m_hwnd, nullptr, TRUE);
+    }
+    else if (wp >= 100 && wp < 200)
+    {
+        m_upProgress = std::min (1.0, (double) (wp - 100) / 100.0);
+        if (m_upPopupVisible) ::InvalidateRect (m_hwnd, nullptr, TRUE);
+    }
+    else if (wp == 2)
+    {
+        std::wstring* p = reinterpret_cast<std::wstring*> (lp);
+        const bool ok = p != nullptr;
+        delete p;
+        m_upBusy = false;
+        if (ok)
+        {
+            m_upState = kUpInstalled;
+            m_upDetail = "已准备更新";
+            // 启动延迟安装批处理（等 MuseScore 退出后静默安装）
+            const std::wstring bat = localAppDataDir () + L"\\DaweiDrumScore\\update\\install_update.bat";
+            ::ShellExecuteW (nullptr, L"open", bat.c_str (), nullptr, nullptr, SW_HIDE);
+        }
+        else
+        {
+            m_upState = kUpDownloadFailed;
+            m_upDetail = "下载失败（已尝试全部下载线路）";
+        }
+        if (m_upPopupVisible) ::InvalidateRect (m_hwnd, nullptr, TRUE);
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -2080,17 +2875,31 @@ void WinView::zoomFit ()
         return;
     markUserScrolling ();
     const double dur = m_backend->durationSec ();
-    m_viewStart = 0.0;
-    m_viewSpan = dur > 0.0 ? dur : 8.0;
+    const double lo  = viewMinSec ();
+    m_viewStart = (dur > 0.0) ? lo : 0.0;
+    m_viewSpan  = (dur > 0.0) ? (dur - lo) : 8.0;
+}
+
+// 视野左界：负偏移时第 1 小节（起始偏移处）在音频 0 秒左侧，视野必须能滚过去，
+// 否则「调完偏移看不到第 1 小节」。负区没有波形（空底），网格/拍号条照画。
+double WinView::viewMinSec () const
+{
+    if (!m_backend) return 0.0;
+    const double off = static_cast<double> (m_backend->offsetSec ());
+    return (off < 0.0) ? off : 0.0;
 }
 
 void WinView::clampView ()
 {
     const double dur = m_backend ? m_backend->durationSec () : 0.0;
-    if (m_viewStart < 0.0)
-        m_viewStart = 0.0;
-    if (dur > 0.0 && m_viewStart > dur)
-        m_viewStart = dur;
+    if (dur <= 0.0) { m_viewStart = 0.0; return; }
+    const double lo = viewMinSec ();
+    if (m_viewStart < lo)
+        m_viewStart = lo;
+    if (m_viewStart + m_viewSpan > dur)
+        m_viewStart = dur - m_viewSpan;
+    if (m_viewStart < lo)
+        m_viewStart = lo;
 }
 
 // 把视野挪到 sec 处 —— 播放头落在画面 25% 的位置（与 macOS 端同一套规则）。
@@ -2112,6 +2921,13 @@ void WinView::onTimer ()
     // 宿主容器窗口若装不下我们（老版本可能给了个 340 宽的窗口），先缩回去，
     // 否则右侧那排按钮会被父窗口裁掉 —— 那比界面窄更糟。
     syncSizeToParent ();
+
+    // 启动 2 秒后静默检查一次更新（有新版只在「更新」按钮上显示红点）
+    if (!m_upAutoChecked && ::GetTickCount () - m_createTick > 2000)
+    {
+        m_upAutoChecked = true;
+        checkUpdateAsync (true);
+    }
 
     if (!m_backend)
         return;
@@ -2258,10 +3074,12 @@ void WinView::refreshLabels ()
 void WinView::applyDefaultView ()
 {
     const double dur = m_backend->durationSec ();
-    if (dur > 0.0 && dur <= kDefaultViewSpanSec)
+    const double lo  = viewMinSec ();
+    const double total = dur - lo;
+    if (dur > 0.0 && total <= kDefaultViewSpanSec)
     {
-        m_viewStart = 0.0;                  // 本来就短，直接全览
-        m_viewSpan  = dur;
+        m_viewStart = lo;                    // 本来就短，直接全览
+        m_viewSpan  = total;
     }
     else
     {
@@ -2544,6 +3362,9 @@ void WinView::onCommand (int id, int notify)
         case IDC_HELP_BTN:
             toggleHelp ();
             break;
+        case IDC_UPDATE_BTN:
+            toggleUpdatePopup ();
+            break;
         case IDC_BRAND:
             // 点底部页脚宣传语 → 用系统默认浏览器打开作者 B 站主页。
             // STATIC 只在带 SS_NOTIFY 时才会发 STN_CLICKED（见 m_brand 创建处）。
@@ -2686,6 +3507,7 @@ LRESULT CALLBACK mainProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     const bool help  = (v && v->helpVisible ());
     // 拍号设置弹层同理：控件已被藏起来，主窗口整块自绘（理由同 setHelp）。
     const bool popup = (v && v->tsPopupVisible ());
+    const bool upopup = (v && v->updatePopupVisible ());
 
     switch (msg)
     {
@@ -2707,7 +3529,18 @@ LRESULT CALLBACK mainProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return reinterpret_cast<LRESULT> (b);
             }
             break;
+        case WM_APP_UPDATE:
+            if (v) v->onUpdateMessage (wp, lp);
+            return 0;
         case WM_PAINT:
+            if (upopup)
+            {
+                PAINTSTRUCT ps;
+                HDC dc = ::BeginPaint (hwnd, &ps);
+                v->paintUpdatePopup (dc);
+                ::EndPaint (hwnd, &ps);
+                return 0;
+            }
             if (popup)
             {
                 PAINTSTRUCT ps;
@@ -2728,12 +3561,18 @@ LRESULT CALLBACK mainProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             break;              // 平时走默认流程（用 COLOR_BTNFACE 擦背景）
         case WM_ERASEBKGND:
-            if (help || popup)
+            if (help || popup || upopup)
                 return 1;       // 背景由 paintHelp / paintTimeSigPopup 整块填，顺便免掉闪烁
             break;
         case WM_LBUTTONDOWN:
         case WM_RBUTTONDOWN:
         case WM_MBUTTONDOWN:
+            if (upopup)
+            {
+                if (msg == WM_LBUTTONDOWN)
+                    v->onUpdatePopupClick (GET_X_LPARAM (lp), GET_Y_LPARAM (lp));
+                return 0;
+            }
             // 拍号设置弹层：只有左键点按钮/面板外才有意义，右键与中键一律吞掉。
             if (popup)
             {
@@ -2763,7 +3602,7 @@ LRESULT CALLBACK mainProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             // ⚠️ 指南 / 拍号弹层可见时滚轮【只吞掉、不关闭】：它们是固定的一屏内容，
             //    但用户习惯性会往下滚一滚看看还有没有，一滚就关 = 用户报的「刚进去就没了」。
             //    关闭只认鼠标按下（见上面 WM_LBUTTONDOWN 那组）。
-            if (help || popup)
+            if (help || popup || upopup)
                 return 0;
             if (v)
             {

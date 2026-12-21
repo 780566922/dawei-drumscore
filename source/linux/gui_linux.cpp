@@ -27,7 +27,12 @@
 //   X11 绘图本身不做双缓冲会闪，这里用 Pixmap 离屏绘制再整体拷贝。
 //==============================================================================
 #include "gui.h"
+#include "update.h"
 #include "crashguard.h"   // ap::crashLog：跟随疑似失效时落一条日志
+
+#include <atomic>
+#include <mutex>
+#include <thread>
 
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
@@ -123,6 +128,7 @@ struct Rect
 
 Rect rOpenBtn  = { 240,   6,  90, 24 };
 Rect rHelpBtn  = { 172,   6,  62, 24 };   ///< 「？帮助」：唤出使用指南覆盖层
+Rect rUpdateBtn = { 120,  6,  46, 24 };   ///< 「更新」：检测更新 / 红点
 Rect rTime     = {  10, 158,  92, 18 };
 Rect rZoomOut  = { 104, 155,  38, 22 };
 Rect rZoomIn   = { 144, 155,  38, 22 };
@@ -215,14 +221,24 @@ struct TsStripBox
     int  beats   = 4;
     int  denom   = 4;
     bool changed = false;   ///< 是不是拍号变化点
+    double bpm   = 120.0;   ///< 该小节生效的 BPM
+    bool bpmChanged = false; ///< 是不是 BPM 变化点
 };
 
 /// 弹层上的一个按钮
 struct TsPopupBtn
 {
     Rect rc;
-    int  kind  = 0;   ///< 0 = 分子选项，1 = 分母选项，2 = 取消该小节的变化
+    int  kind  = 0;   ///< 0 分子，1 分母，2 BPM −，3 BPM ＋，4 取消拍号变化，5 取消速度变化
     int  value = 0;
+};
+
+struct UpPopupBtn { Rect rc {}; int action = 0; };   ///< 0 关闭 1 检测 2 下载 3 发布页
+enum
+{
+    kUpIdle = 0, kUpChecking = 1, kUpLatest = 2, kUpAvailable = 3,
+    kUpDownloading = 4, kUpDownloadFailed = 5, kUpInstalling = 6,
+    kUpInstallFailed = 7, kUpInstalled = 8
 };
 
 //------------------------------------------------------------------------------
@@ -374,6 +390,8 @@ private:
     /// 显示/隐藏使用指南覆盖层。
     void toggleHelp ();
     void clampView ();
+    /// 视野左界 = min(0, 起始偏移)：负偏移时第 1 小节在音频 0 秒左侧，允许滚过去
+    double viewMinSec () const;
     void afterLoad ();
     /// ⭐ 视图重建后把后端里存的视野读回来（见实现处的说明）
     void restoreViewState ();
@@ -398,9 +416,37 @@ private:
     void closeTimeSigPopup ();
     void applyTimeSigChange (int bar, int beats, int denom);
     void removeTimeSigChange (int bar);
+    /// 该小节生效的 BPM 与「是否有 BPM 变化」
+    void bpmAtBar (int bar, double& bpm, bool& hasChange) const;
+    double inheritedBpmAtBar (int bar) const;
+    void applyBpmChange (int bar, double bpm);
+    void removeBpmChange (int bar);
+    /// 按后端当前值刷新弹层显示（拍号 + 速度）
+    void syncTsPopupFields (int bar);
     void layoutTsPopup ();
     /// 弹层可见时，点击先交给它；返回 true = 事件已被吃掉
-    bool onTimeSigPopupClick (int x, int y);
+    bool onTimeSigPopupClick (int x, int y, unsigned state);
+    //---- 检测更新 ----
+    void toggleUpdatePopup ();
+    void closeUpdatePopup ();
+    void paintUpdatePopup (XftDraw* xd);
+    bool onUpdatePopupClick (int x, int y, unsigned state);
+    void layoutUpdatePopup ();
+    void startUpdateCheck (bool silent);
+    void startUpdateDownload ();
+    void pumpUpdateSignal ();
+    bool m_upPopupVisible = false;
+    int  m_upState = kUpIdle;
+    bool m_upHasNew = false;
+    bool m_upBusy = false;
+    bool m_upAutoChecked = false;
+    std::string m_upVersion, m_upDetail, m_upAssetUrl, m_upSha, m_upTag;
+    long long m_upSize = 0;
+    std::atomic<int> m_upSignal { 0 };   ///< 1 检查结果到了 2 下载结果到了
+    std::string m_upSignalBody;
+    std::mutex m_upMutex;
+    std::vector<UpPopupBtn> m_upPopupBtns;
+    Rect m_upPopupBox = { 0, 0, 0, 0 };
 
     void refreshCache ();
 
@@ -478,6 +524,9 @@ private:
     int  m_tsPopupBeats     = 4;
     int  m_tsPopupDenom     = 4;
     bool m_tsPopupHasChange = false;
+    double m_tsPopupBpm    = 120.0;
+    bool m_tsPopupBpmHasChange = false;
+    Rect m_tsPopupBpmBox = { 0, 0, 0, 0 };
     std::vector<TsPopupBtn> m_tsPopupBtns;   ///< 绘制与命中测试共用同一份
     Rect m_tsPopupBox = { 0, 0, 0, 0 };      ///< 弹层面板矩形
 
@@ -539,7 +588,7 @@ private:
     enum
     {
         ID_NONE = 0,
-        ID_OPEN, ID_ZOOM_OUT, ID_ZOOM_IN, ID_ZOOM_FIT, ID_BACK, ID_HELP,
+        ID_OPEN, ID_ZOOM_OUT, ID_ZOOM_IN, ID_ZOOM_FIT, ID_BACK, ID_HELP, ID_UPDATE,
         ID_OFFSET_ZERO,        // 「归零」：把起始偏移一键清零
         ID_GRID, ID_NUM, ID_BPM_BOX, ID_BPM_UP, ID_BPM_DOWN,
         ID_TIMESIG, ID_VOLUME,
@@ -789,6 +838,7 @@ void X11View::layoutAll ()
     // ---- 顶栏（右对齐）----
     rOpenBtn = Rect { pw - pad - 90, 6, 90, 24 };                    // 240
     rHelpBtn = Rect { pw - pad - 90 - 6 - 62, 6, 62, 24 };           // 172
+    rUpdateBtn = Rect { pw - pad - 90 - 6 - 62 - 6 - 46, 6, 46, 24 };  // 120
 
     // ---- 时间 / 缩放 / 回到播放头 ----
     rTime    = Rect { 10, bottomTop, 92, 18 };                       // 158
@@ -840,9 +890,16 @@ void* X11View::threadEntry (void* self)
 void X11View::runLoop ()
 {
     double lastPaint = 0.0;
+    const double loopStart = nowSec ();
 
     while (!m_stopThread)
     {
+        pumpUpdateSignal ();
+        if (!m_upAutoChecked && nowSec () - loopStart > 2.0)
+        {
+            m_upAutoChecked = true;
+            startUpdateCheck (true);
+        }
         bool needsPaint = false;
 
         ::XLockDisplay (m_dpy);
@@ -1191,6 +1248,8 @@ void X11View::paint ()
     // 顺序固定成「最后画 = 最上层」，不依赖任何 z 序 —— 铁律 15）。
     if (m_tsPopupVisible)
         paintTimeSigPopup (m_xftDraw);
+    if (m_upPopupVisible)
+        paintUpdatePopup (m_xftDraw);
 
     ::XCopyArea (m_dpy, m_pixmap, m_win, m_gc, 0, 0,
                  static_cast<unsigned> (m_w), static_cast<unsigned> (m_h), 0, 0);
@@ -1402,6 +1461,7 @@ void X11View::drawControls (XftDraw* xd)
     // 「？帮助」：唤出使用指南覆盖层。有用户反馈不知道怎么用，
     // 说明书必须能在界面上直接点开，不能只躺在安装目录的 readme 里。
     button (xd, rHelpBtn, "？帮助", ID_HELP);
+    button (xd, rUpdateBtn, m_upHasNew ? "● 更新" : "更新", ID_UPDATE);
 
     drawText (xd, rTime.x, rTime.y + 14, m_timeText.c_str (), xc (CText), m_fontSmall);
 
@@ -1511,7 +1571,7 @@ void X11View::drawHelp (XftDraw* xd)
         "#2  填速度：先填 BPM 和拍号（如 120、4/4）。",
         "     填好了网格小节线才对得上谱子的小节；",
         "     留空 = 自动，跟着乐谱走。",
-        "     谱子中途换拍号时，点波形顶部的拍号块改那一小节（选回原值即取消）。",
+        "     谱子中途换拍号或变速时，点顶部拍号块改这一小节（选回原值即取消）。",
         "",
         "#3  对拍子：按住 Ctrl（或 Alt）在波形上左右拖网格，",
         "     把「1」那条小节线拖到音乐的第一拍上（对准波形里的",
@@ -1585,13 +1645,15 @@ void X11View::rebuildBars (std::vector<ap::BarMark>& out) const
 
     std::vector<ap::TimeSigChange> changes;
     m_backend->getTimeSigChanges (changes);
+    std::vector<ap::TempoChange> bpmChanges;
+    m_backend->getBpmChanges (bpmChanges);
 
     ap::buildBars (m_viewStart, m_viewStart + m_viewSpan,
                    static_cast<double> (m_backend->offsetSec ()),
                    60.0 / static_cast<double> (bpm),
                    m_backend->gridBeatsPerBar (),
                    m_backend->gridBeatDenominator (),
-                   changes, out);
+                   changes, bpmChanges, out);
 }
 
 // 拍号条上的方块布局。
@@ -1619,11 +1681,17 @@ std::vector<TsStripBox> X11View::tsStripBoxes () const
         const int x = secToX (m.startSec);
 
         TsStripBox b;
-        b.rc      = Rect { x - w / 2, boxTop, w, kTsBoxH };
+        // 画面最左端的方块（例如负偏移时的第 1 小节）若一半露在画面外，往里挪到完整可见
+        int bx = x - w / 2;
+        if (bx < kWaveX) bx = kWaveX;
+        if (bx + w > kWaveX + kWaveW) bx = std::max (kWaveX, kWaveX + kWaveW - w);
+        b.rc      = Rect { bx, boxTop, w, kTsBoxH };
         b.bar     = m.bar;
         b.beats   = m.beats;
         b.denom   = m.denom;
         b.changed = m.changed;
+        b.bpm     = m.bpm;
+        b.bpmChanged = m.bpmChanged;
 
         if (b.rc.x < lastRight + kTsBoxGap)
             continue;                       // 挤不下 → 跳过
@@ -1650,6 +1718,13 @@ void X11View::drawTimeSigStrip (const std::vector<TsStripBox>& boxes)
         std::snprintf (label, sizeof label, "%d/%d", b.beats, b.denom);
         drawTextCentered (m_xftDraw, b.rc, label,
                           b.changed ? xc (CText) : xc (CWhite), m_fontSmall);
+
+        // BPM 变化点：方块右上角一个小圆点（独立于拍号变化的整块橙色）
+        if (b.bpmChanged)
+        {
+            const Rect dot { b.rc.x + b.rc.w - 6, b.rc.y + 2, 4, 4 };
+            fillRect (m_pixmap, dot, b.changed ? px (CText) : px (CTsSel));
+        }
     }
 }
 
@@ -1712,21 +1787,61 @@ void X11View::inheritedTimeSigAtBar (int bar, int& beats, int& denom) const
     denom = d;
 }
 
+void X11View::bpmAtBar (int bar, double& bpm, bool& hasChange) const
+{
+    float g = m_backend ? m_backend->gridBPM () : 0.0f;
+    if (g <= 0.0f && m_tl.tempoValid) g = m_tl.bpm;
+    if (g <= 0.0f) g = 120.0f;
+    double b = static_cast<double> (g);
+    bool has = false;
+    std::vector<ap::TempoChange> changes;
+    if (m_backend) m_backend->getBpmChanges (changes);
+    for (const ap::TempoChange& c : changes)
+    {
+        if (c.bar == bar) has = true;
+        if (c.bar <= bar) b = c.bpm;
+    }
+    bpm = b;
+    hasChange = has;
+}
+
+double X11View::inheritedBpmAtBar (int bar) const
+{
+    float g = m_backend ? m_backend->gridBPM () : 0.0f;
+    if (g <= 0.0f && m_tl.tempoValid) g = m_tl.bpm;
+    if (g <= 0.0f) g = 120.0f;
+    double b = static_cast<double> (g);
+    std::vector<ap::TempoChange> changes;
+    if (m_backend) m_backend->getBpmChanges (changes);
+    for (const ap::TempoChange& c : changes)
+        if (c.bar < bar) b = c.bpm;
+    return b;
+}
+
+void X11View::syncTsPopupFields (int bar)
+{
+    int beats = 4, denom = 4;
+    bool has = false;
+    timeSigAtBar (bar, beats, denom, has);
+    double bpm = 120.0;
+    bool bpmHas = false;
+    bpmAtBar (bar, bpm, bpmHas);
+    m_tsPopupBar          = bar;
+    m_tsPopupBeats        = beats;
+    m_tsPopupDenom        = denom;
+    m_tsPopupHasChange    = has;
+    m_tsPopupBpm          = bpm;
+    m_tsPopupBpmHasChange = bpmHas;
+}
+
 void X11View::openTimeSigPopup (int bar)
 {
     if (!m_backend || !m_backend->hasAudio ())
         return;
 
-    int beats = 4, denom = 4;
-    bool has = false;
-    timeSigAtBar (bar, beats, denom, has);
-
     m_helpVisible = false;      // 别和帮助层叠在一起
-    m_tsPopupVisible   = true;
-    m_tsPopupBar       = bar;
-    m_tsPopupBeats     = beats;
-    m_tsPopupDenom     = denom;
-    m_tsPopupHasChange = has;
+    m_tsPopupVisible = true;
+    syncTsPopupFields (bar);
 
     m_hotId = ID_NONE;          // 别让底下的按钮留着「热」态
     m_dirty = true;
@@ -1755,10 +1870,8 @@ void X11View::applyTimeSigChange (int bar, int beats, int denom)
     else
         m_backend->setTimeSigChange (bar, beats, denom);
 
-    // 面板留在屏幕上，方便连着调分子 / 分母
-    m_tsPopupBeats     = beats;
-    m_tsPopupDenom     = denom;
-    m_tsPopupHasChange = !same;
+    // 面板留在屏幕上，方便连着调分子 / 分母 / 速度
+    syncTsPopupFields (bar);
     m_dirty = true;
 }
 
@@ -1767,13 +1880,34 @@ void X11View::removeTimeSigChange (int bar)
     if (!m_backend)
         return;
     m_backend->clearTimeSigChange (bar);
+    syncTsPopupFields (bar);
+    m_dirty = true;
+}
 
-    int b = 4, d = 4;
-    bool has = false;
-    timeSigAtBar (bar, b, d, has);
-    m_tsPopupBeats     = b;
-    m_tsPopupDenom     = d;
-    m_tsPopupHasChange = false;
+void X11View::applyBpmChange (int bar, double bpm)
+{
+    if (!m_backend)
+        return;
+    if (bpm < 20.0)  bpm = 20.0;
+    if (bpm > 400.0) bpm = 400.0;
+    bpm = std::floor (bpm + 0.5);
+
+    const double inh = std::floor (inheritedBpmAtBar (bar) + 0.5);
+    if (std::fabs (bpm - inh) < 0.5)
+        m_backend->clearBpmChange (bar);     // 改回继承值 → 等于取消
+    else
+        m_backend->setBpmChange (bar, bpm);
+
+    syncTsPopupFields (bar);
+    m_dirty = true;
+}
+
+void X11View::removeBpmChange (int bar)
+{
+    if (!m_backend)
+        return;
+    m_backend->clearBpmChange (bar);
+    syncTsPopupFields (bar);
     m_dirty = true;
 }
 
@@ -1783,7 +1917,7 @@ void X11View::layoutTsPopup ()
 {
     m_tsPopupBtns.clear ();
 
-    const int padX = 14, labelW = 34, headH = 30, rowH = 30, removeH = 22;
+    const int padX = 14, labelW = 34, headH = 30, rowH = 30, removeH = 22, hintH = 18;
     const int maxRowW = std::max (120, m_w - 8 - padX * 2 - labelW - 6);
 
     int btnW = 34;
@@ -1797,11 +1931,15 @@ void X11View::layoutTsPopup ()
             btnW = std::max (16, (maxRowW - gap * (kTsBeatChoiceCount - 1)) / kTsBeatChoiceCount);
     }
     const int btnH = 22;
+    const int bpmBoxW = 52;
 
     const int row1W = labelW + 6 + kTsBeatChoiceCount  * (btnW + gap) - gap;
     const int row2W = labelW + 6 + kTsDenomChoiceCount * (btnW + gap) - gap;
-    const int boxW  = std::max (row1W, row2W) + padX * 2;
-    const int boxH  = headH + rowH * 2 + (m_tsPopupHasChange ? 26 : 0) + 14;
+    const int row3W = labelW + 6 + btnW + gap + bpmBoxW + gap + btnW;
+    const int cancelCount = (m_tsPopupHasChange ? 1 : 0) + (m_tsPopupBpmHasChange ? 1 : 0);
+    const int cancelH = cancelCount > 0 ? 26 : 0;
+    const int boxW  = std::max (std::max (row1W, row2W), row3W) + padX * 2;
+    const int boxH  = headH + rowH * 3 + hintH + cancelH + 10;
 
     const int boxX = std::max (0, (m_w - boxW) / 2);
     const int boxY = std::max (0, (m_h - boxH) / 2);
@@ -1830,14 +1968,55 @@ void X11View::layoutTsPopup ()
         m_tsPopupBtns.push_back (b);
         x += btnW + gap;
     }
-    if (m_tsPopupHasChange)
+
+    // 第三排：速度 [−] [数值框] [＋]
+    y += rowH;
+    x = startX;
     {
-        y += rowH;
         TsPopupBtn b;
-        b.rc    = Rect { m_tsPopupBox.x + padX, y, boxW - padX * 2, removeH };
-        b.kind  = 2;
+        b.rc = Rect { x, y, btnW, btnH };
+        b.kind = 2;
         b.value = 0;
         m_tsPopupBtns.push_back (b);
+        x += btnW + gap;
+
+        m_tsPopupBpmBox = Rect { x, y, bpmBoxW, btnH };
+        x += bpmBoxW + gap;
+
+        TsPopupBtn p;
+        p.rc = Rect { x, y, btnW, btnH };
+        p.kind = 3;
+        p.value = 0;
+        m_tsPopupBtns.push_back (p);
+    }
+
+    y += rowH;
+    y += hintH;
+    if (cancelCount > 0)
+    {
+        const int totalW = boxW - padX * 2;
+        if (cancelCount == 1)
+        {
+            TsPopupBtn b;
+            b.rc    = Rect { m_tsPopupBox.x + padX, y, totalW, removeH };
+            b.kind  = m_tsPopupHasChange ? 4 : 5;
+            b.value = 0;
+            m_tsPopupBtns.push_back (b);
+        }
+        else
+        {
+            const int w = (totalW - gap) / 2;
+            TsPopupBtn b1;
+            b1.rc    = Rect { m_tsPopupBox.x + padX, y, w, removeH };
+            b1.kind  = 4;
+            b1.value = 0;
+            m_tsPopupBtns.push_back (b1);
+            TsPopupBtn b2;
+            b2.rc    = Rect { m_tsPopupBox.x + padX + w + gap, y, w, removeH };
+            b2.kind  = 5;
+            b2.value = 0;
+            m_tsPopupBtns.push_back (b2);
+        }
     }
 }
 
@@ -1856,34 +2035,64 @@ void X11View::paintTimeSigPopup (XftDraw* xd)
     frameRect (m_pixmap, m_tsPopupBox, px (CBtnEdge));
 
     char title[64];
-    std::snprintf (title, sizeof title, "第 %d 小节  拍号", m_tsPopupBar);
+    std::snprintf (title, sizeof title, "第 %d 小节  拍号 / 速度", m_tsPopupBar);
     drawText (xd, m_tsPopupBox.x + 14, m_tsPopupBox.y + 8 + m_font->ascent,
               title, xc (CCheckOn), m_fontBold);
 
-    // 两排的行标签（与 layoutTsPopup 的 headH / rowH 对应）
+    // 三排的行标签（与 layoutTsPopup 的 headH / rowH 对应）
     drawText (xd, m_tsPopupBox.x + 14,
               m_tsPopupBox.y + 30 + 4 + m_fontSmall->ascent,
               "分子", xc (CTextDim), m_fontSmall);
     drawText (xd, m_tsPopupBox.x + 14,
               m_tsPopupBox.y + 60 + 4 + m_fontSmall->ascent,
               "分母", xc (CTextDim), m_fontSmall);
+    drawText (xd, m_tsPopupBox.x + 14,
+              m_tsPopupBox.y + 90 + 4 + m_fontSmall->ascent,
+              "速度", xc (CTextDim), m_fontSmall);
+
+    // 速度数值框（该小节生效的 BPM）
+    {
+        fillRect (m_pixmap, m_tsPopupBpmBox,
+                  m_tsPopupBpmHasChange ? px (CTsSel) : px (CWhite));
+        frameRect (m_pixmap, m_tsPopupBpmBox,
+                   m_tsPopupBpmHasChange ? px (CTsSel) : px (CBtnEdge));
+        char val[32];
+        std::snprintf (val, sizeof val, "%d",
+                       static_cast<int> (m_tsPopupBpm + 0.5));
+        drawTextCentered (xd, m_tsPopupBpmBox, val, xc (CText), m_fontSmall);
+    }
+
+    // 底部提示
+    drawText (xd, m_tsPopupBox.x + 14,
+              m_tsPopupBox.y + 120 + 4 + m_fontSmall->ascent,
+              "速度从本小节起生效；点 - / + 调整，Shift 一次 5",
+              xc (CTextDim), m_fontSmall);
 
     for (const TsPopupBtn& b : m_tsPopupBtns)
     {
         const bool sel = (b.kind == 0 && b.value == m_tsPopupBeats)
                       || (b.kind == 1 && b.value == m_tsPopupDenom);
+        const bool isCancel = (b.kind == 4 || b.kind == 5);
 
         unsigned long bg = px (CWhite);
         XftColor*     fg = xc (CText);
-        if (b.kind == 2)      { bg = px (CTsRemove); fg = xc (CWhite); }
-        else if (sel)         { bg = px (CTsSel);    fg = xc (CText); }
+        if (isCancel)          { bg = px (CTsRemove); fg = xc (CWhite); }
+        else if (sel)          { bg = px (CTsSel);    fg = xc (CText); }
 
         fillRect (m_pixmap, b.rc, bg);
-        frameRect (m_pixmap, b.rc, b.kind == 2 ? px (CTsRemove) : px (CBtnEdge));
+        frameRect (m_pixmap, b.rc, isCancel ? px (CTsRemove) : px (CBtnEdge));
 
-        if (b.kind == 2)
+        if (b.kind == 4)
         {
-            drawTextCentered (xd, b.rc, "取消该小节的变化", fg, m_fontSmall);
+            drawTextCentered (xd, b.rc, "取消拍号变化", fg, m_fontSmall);
+        }
+        else if (b.kind == 5)
+        {
+            drawTextCentered (xd, b.rc, "取消速度变化", fg, m_fontSmall);
+        }
+        else if (b.kind == 2 || b.kind == 3)
+        {
+            drawTextCentered (xd, b.rc, (b.kind == 3) ? "+" : "-", fg, m_fontSmall);
         }
         else
         {
@@ -1895,7 +2104,7 @@ void X11View::paintTimeSigPopup (XftDraw* xd)
 }
 
 // 弹层可见时，点击先交给它。返回 true = 事件已被吃掉（调用方直接 return）。
-bool X11View::onTimeSigPopupClick (int x, int y)
+bool X11View::onTimeSigPopupClick (int x, int y, unsigned state)
 {
     if (!m_tsPopupVisible)
         return false;
@@ -1909,8 +2118,15 @@ bool X11View::onTimeSigPopupClick (int x, int y)
             applyTimeSigChange (m_tsPopupBar, b.value, m_tsPopupDenom);
         else if (b.kind == 1)
             applyTimeSigChange (m_tsPopupBar, m_tsPopupBeats, b.value);
-        else
+        else if (b.kind == 2 || b.kind == 3)
+        {
+            const double step = (state & ShiftMask) ? 5.0 : 1.0;
+            applyBpmChange (m_tsPopupBar, m_tsPopupBpm + (b.kind == 3 ? step : -step));
+        }
+        else if (b.kind == 4)
             removeTimeSigChange (m_tsPopupBar);
+        else
+            removeBpmChange (m_tsPopupBar);
         return true;
     }
 
@@ -1970,11 +2186,451 @@ static void openBrandHome ()
     ::waitpid (mid, &status, 0);   // 只等中间层（它 fork 完就退了），不会阻塞
 }
 
+//------------------------------------------------------------------------------
+// 检测更新（curl / wget 后台线程；结果用原子信号送回 GUI 线程）
+//------------------------------------------------------------------------------
+namespace {
+
+bool linuxHttpText (const std::string& url, std::string& out)
+{
+    const std::string cmd = "curl -fsSL --max-time 8 '" + url + "' 2>/dev/null || "
+                            "wget -qO- --timeout=8 '" + url + "' 2>/dev/null";
+    FILE* f = ::popen (cmd.c_str (), "r");
+    if (!f) return false;
+    char buf[4096];
+    size_t n;
+    while ((n = std::fread (buf, 1, sizeof buf, f)) > 0) out.append (buf, n);
+    const int rc = ::pclose (f);
+    return rc == 0 && !out.empty ();
+}
+
+bool linuxHttpFile (const std::string& url, const std::string& dest)
+{
+    const std::string cmd = "curl -fsSL --max-time 600 -o '" + dest + "' '" + url + "' 2>/dev/null || "
+                            "wget -q -O '" + dest + "' --timeout=30 '" + url + "' 2>/dev/null";
+    if (std::system (cmd.c_str ()) != 0) return false;
+    return ::access (dest.c_str (), R_OK) == 0;
+}
+
+std::string linuxPluginBundle ()
+{
+    FILE* f = std::fopen ("/proc/self/maps", "r");
+    if (f)
+    {
+        char line[2048];
+        while (std::fgets (line, sizeof line, f))
+        {
+            const char* pos = std::strstr (line, ".vst3");
+            if (!pos) continue;
+            const char* slash = std::strchr (line, '/');
+            if (!slash) continue;
+            std::string p (slash, pos - slash + 5);
+            std::fclose (f);
+            return p;
+        }
+        std::fclose (f);
+    }
+    const char* home = std::getenv ("HOME");
+    return home ? (std::string (home) + "/.vst3/DaweiDrumScore.vst3") : std::string ();
+}
+
+std::string findExtractedVst3 (const std::string& dir)
+{
+    const std::string cmd = "find '" + dir + "' -maxdepth 2 -name '*.vst3' -type d 2>/dev/null | head -1";
+    FILE* f = ::popen (cmd.c_str (), "r");
+    if (!f) return std::string ();
+    char buf[1024] = {0};
+    if (!std::fgets (buf, sizeof buf, f)) { ::pclose (f); return std::string (); }
+    ::pclose (f);
+    std::string s (buf);
+    while (!s.empty () && (s.back () == '\n' || s.back () == '\r')) s.pop_back ();
+    return s;
+}
+
+std::string sha256FileHex (const std::string& path)
+{
+    FILE* f = std::fopen (path.c_str (), "rb");
+    if (!f) return std::string ();
+    ap::update::Sha256 h;
+    char buf[65536];
+    size_t n;
+    while ((n = std::fread (buf, 1, sizeof buf, f)) > 0) h.update (buf, n);
+    std::fclose (f);
+    return h.finalHex ();
+}
+
+} // namespace
+
+void X11View::toggleUpdatePopup ()
+{
+    if (m_upPopupVisible) { closeUpdatePopup (); return; }
+    m_helpVisible = false;
+    if (m_tsPopupVisible) closeTimeSigPopup ();
+    m_upPopupVisible = true;
+    m_dirty = true;
+    startUpdateCheck (false);
+}
+
+void X11View::closeUpdatePopup ()
+{
+    if (!m_upPopupVisible) return;
+    m_upPopupVisible = false;
+    m_upPopupBtns.clear ();
+    m_dirty = true;
+}
+
+void X11View::startUpdateCheck (bool silent)
+{
+    if (m_upBusy) return;
+    m_upBusy = true;
+    m_upState = kUpChecking;
+    if (!silent) m_upDetail.clear ();
+    m_dirty = true;
+
+    std::thread ([this] ()
+    {
+        std::string body;
+        if (!linuxHttpText (ap::update::kLatestApiUrl, body))
+            body.clear ();
+        if (body.empty ())
+        {
+            // API 被墙 / 限流：读 releases/latest 的最终跳转地址拿 tag
+            FILE* f = ::popen ("curl -fsSLI -o /dev/null -w '%{url_effective}' --max-time 8 "
+                               "'https://github.com/780566922/dawei-drumscore/releases/latest' 2>/dev/null", "r");
+            char buf[1024] = {0};
+            if (f && std::fgets (buf, sizeof buf, f)) { /* ok */ }
+            if (f) ::pclose (f);
+            std::string eff (buf);
+            const size_t pos = eff.find ("/tag/");
+            if (pos != std::string::npos)
+            {
+                std::string tag = eff.substr (pos + 5);
+                while (!tag.empty () && (tag.back () == '\n' || tag.back () == '\r')) tag.pop_back ();
+                if (!tag.empty ()) body = "TAG:" + tag;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk (m_upMutex);
+            m_upSignalBody = body;
+        }
+        m_upSignal.store (1);
+    }).detach ();
+}
+
+void X11View::startUpdateDownload ()
+{
+    if (m_upBusy) return;
+    if (m_upState != kUpAvailable && m_upState != kUpDownloadFailed) return;
+    m_upBusy = true;
+    m_upState = kUpDownloading;
+    m_dirty = true;
+
+    std::thread ([this] ()
+    {
+        const std::string dir = "/tmp/DaweiDrumScore-update-" + std::to_string ((long) ::getpid ());
+        ::mkdir (dir.c_str (), 0700);
+        const std::string tgz = dir + "/update.tar.gz";
+        bool ok = false;
+        for (const std::string& url : ap::update::downloadCandidates (m_upAssetUrl))
+        {
+            if (linuxHttpFile (url, tgz)) { ok = true; break; }
+        }
+        std::string result;
+        if (!ok)
+            result = "fail:下载失败（已尝试全部下载线路）";
+        else
+        {
+            if (!m_upSha.empty ())
+            {
+                std::string got = sha256FileHex (tgz);
+                std::string want = m_upSha;
+                for (char& c : got)  c = (char) std::tolower ((unsigned char) c);
+                for (char& c : want) c = (char) std::tolower ((unsigned char) c);
+                if (got != want) result = "fail:安装包校验失败（文件不完整），请重试";
+            }
+            if (result.empty ())
+            {
+                const std::string outDir = dir + "/x";
+                ::mkdir (outDir.c_str (), 0700);
+                const std::string tarCmd = "tar -xzf '" + tgz + "' -C '" + outDir + "' 2>/dev/null";
+                if (std::system (tarCmd.c_str ()) != 0)
+                    result = "fail:无法解压更新包";
+                else
+                {
+                    const std::string neu = findExtractedVst3 (outDir);
+                    const std::string bundle = linuxPluginBundle ();
+                    if (neu.empty () || bundle.empty ())
+                        result = "fail:找不到当前插件目录，请打开发布页手动安装";
+                    else
+                    {
+                        const std::string bak = dir + "/backup.bak";
+                        const std::string cp  = "cp -R '" + bundle + "' '" + bak + "' && rm -rf '" + bundle
+                                              + "' && cp -R '" + neu + "' '" + bundle + "'";
+                        if (std::system (cp.c_str ()) != 0)
+                        {
+                            // 失败：恢复备份
+                            std::system (("rm -rf '" + bundle + "' && cp -R '" + bak + "' '" + bundle + "'").c_str ());
+                            result = "fail:没有写入权限，请打开发布页手动安装";
+                        }
+                        else
+                        {
+                            if (::access (bundle.c_str (), F_OK) == 0 && ::access ((bundle + "/Contents").c_str (), X_OK) == 0)
+                            {
+                                std::system (("rm -rf '" + dir + "'").c_str ());
+                                result = "ok";
+                            }
+                            else
+                            {
+                                std::system (("rm -rf '" + bundle + "' && cp -R '" + bak + "' '" + bundle + "'").c_str ());
+                                result = "fail:安装校验失败，已恢复原版本";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk (m_upMutex);
+            m_upSignalBody = result;
+        }
+        m_upSignal.store (2);
+    }).detach ();
+}
+
+void X11View::pumpUpdateSignal ()
+{
+    const int sig = m_upSignal.exchange (0);
+    if (sig == 0) return;
+    std::string body;
+    {
+        std::lock_guard<std::mutex> lk (m_upMutex);
+        body.swap (m_upSignalBody);
+    }
+    m_upBusy = false;
+    if (sig == 1)
+    {
+        ap::update::Release rel;
+        bool ok = false;
+        if (body.compare (0, 4, "TAG:") == 0)
+        {
+            rel = ap::update::releaseFromTag (body.substr (4), ap::update::kLinux);
+            ok = true;
+        }
+        else
+            ok = ap::update::parseLatestRelease (body, rel);
+
+        if (ok)
+        {
+            if (ap::update::isNewerVersion (rel.version, ap::kPluginVersion))
+            {
+                m_upState = kUpAvailable;
+                m_upHasNew = true;
+                m_upVersion = rel.version;
+                ap::update::Asset a;
+                if (ap::update::pickUpdateAsset (rel.assets, rel.tag, ap::update::kLinux, a))
+                {
+                    m_upAssetUrl = a.url; m_upSha = a.sha256; m_upSize = a.size;
+                }
+                else
+                {
+                    bool o = false;
+                    const std::string nm = ap::update::expectedAssetName (rel.tag, ap::update::kLinux, o);
+                    m_upAssetUrl = "https://github.com/" + std::string (ap::update::kRepoSlug)
+                                 + "/releases/download/" + rel.tag + "/" + nm;
+                    m_upSha.clear ();
+                }
+            }
+            else
+            {
+                m_upState = kUpLatest;
+                m_upHasNew = false;
+            }
+        }
+        else
+        {
+            m_upState = kUpIdle;
+            m_upDetail = "检查更新失败（网络不可用或版本库不可达）";
+        }
+    }
+    else if (sig == 2)
+    {
+        if (body == "ok")
+        {
+            m_upState = kUpInstalled;
+            m_upDetail.clear ();
+        }
+        else
+        {
+            m_upState = kUpInstallFailed;
+            if (body.compare (0, 5, "fail:") == 0) m_upDetail = body.substr (5);
+            else m_upDetail = body.empty () ? "更新失败" : body;
+        }
+    }
+    m_dirty = true;
+}
+
+void X11View::layoutUpdatePopup ()
+{
+    m_upPopupBtns.clear ();
+    std::string title;
+    std::vector<std::string> lines;
+    std::vector<int> actions;
+    char b[256];
+    switch (m_upState)
+    {
+        case kUpChecking: title = "检查更新"; lines = { "正在连接 GitHub 查看最新版本…" }; actions = { 3 }; break;
+        case kUpLatest: title = "已是最新版本";
+                        lines = { std::string ("当前版本 v") + ap::kPluginVersion, "已是最新版本" }; actions = { 1, 3 }; break;
+        case kUpAvailable: title = "发现新版本 v" + m_upVersion;
+                           lines = { std::string ("当前版本 v") + ap::kPluginVersion,
+                                     "新版本 v" + m_upVersion,
+                                     "下载完成后自动更新；失败会自动恢复原版本" };
+                           actions = { 2, 3 }; break;
+        case kUpDownloading: title = "正在下载 v" + m_upVersion; lines = { "正在下载更新包…" }; actions = { }; break;
+        case kUpDownloadFailed: title = "下载失败";
+                                lines = { m_upDetail.empty () ? std::string ("下载失败") : m_upDetail,
+                                          "可以重试，或打开发布页手动下载" }; actions = { 2, 3 }; break;
+        case kUpInstalling: title = "正在安装更新"; lines = { "正在安装，请稍候…" }; actions = { }; break;
+        case kUpInstallFailed: title = "更新失败";
+                               lines = { m_upDetail.empty () ? std::string ("更新失败") : m_upDetail,
+                                         "当前版本仍可正常使用；也可打开发布页手动下载" };
+                               actions = { 3 }; break;
+        case kUpInstalled: title = "更新完成";
+                           lines = { "已更新到 v" + m_upVersion, "重启 MuseScore 后生效" };
+                           actions = { 0, 3 }; break;
+        default: title = "检查更新";
+                 if (!m_upDetail.empty ()) lines.push_back (m_upDetail);
+                 lines.push_back (std::string ("当前版本 v") + ap::kPluginVersion);
+                 lines.push_back ("点「检测更新」查看是否有新版本");
+                 actions = { 1, 3 }; break;
+    }
+
+    const int padX = 16, lineH = 20, titleH = 32, btnH = 26, btnW = 96, gap = 8;
+    int contentW = 320;
+    for (const std::string& l : lines)
+        contentW = std::max (contentW, (int) (l.size () * 12.5) + 8);
+    const int nBtn = (int) actions.size ();
+    if (nBtn > 0) contentW = std::max (contentW, nBtn * btnW + (nBtn - 1) * gap);
+    const int boxW = contentW + padX * 2;
+    const int boxH = titleH + (int) lines.size () * lineH + (nBtn > 0 ? 28 + btnH : 0) + 16;
+    const int boxX = std::max (0, (m_w - boxW) / 2);
+    const int boxY = std::max (0, (m_h - boxH) / 2);
+    m_upPopupBox = Rect { boxX, boxY, boxW, boxH };
+
+    if (nBtn > 0)
+    {
+        const int totalW = nBtn * btnW + (nBtn - 1) * gap;
+        int x = m_upPopupBox.x + (boxW - totalW) / 2;
+        const int y = m_upPopupBox.y + boxH - 16 - btnH;
+        for (int a : actions)
+        {
+            UpPopupBtn btn;
+            btn.rc = Rect { x, y, btnW, btnH };
+            btn.action = a;
+            m_upPopupBtns.push_back (btn);
+            x += btnW + gap;
+        }
+    }
+}
+
+void X11View::paintUpdatePopup (XftDraw* xd)
+{
+    layoutUpdatePopup ();
+    // 不透明浅色卡片（同拍号弹层：X11 FillRect 无 alpha）
+    fillRect (m_pixmap, Rect { 0, 0, m_w, m_h }, px (CBtnFace));
+    fillRect (m_pixmap, m_upPopupBox, px (CWhite));
+    frameRect (m_pixmap, m_upPopupBox, px (CBtnEdge));
+
+    std::string title;
+    std::vector<std::string> lines;
+    switch (m_upState)
+    {
+        case kUpChecking: title = "检查更新"; lines = { "正在连接 GitHub 查看最新版本…" }; break;
+        case kUpLatest: title = "已是最新版本"; lines = { std::string ("当前版本 v") + ap::kPluginVersion, "已是最新版本" }; break;
+        case kUpAvailable: title = "发现新版本 v" + m_upVersion;
+                           lines = { std::string ("当前版本 v") + ap::kPluginVersion, "新版本 v" + m_upVersion,
+                                     "下载完成后自动更新；失败会自动恢复原版本" }; break;
+        case kUpDownloading: title = "正在下载 v" + m_upVersion; lines = { "正在下载更新包…" }; break;
+        case kUpDownloadFailed: title = "下载失败";
+                                lines = { m_upDetail.empty () ? std::string ("下载失败") : m_upDetail,
+                                          "可以重试，或打开发布页手动下载" }; break;
+        case kUpInstalling: title = "正在安装更新"; lines = { "正在安装，请稍候…" }; break;
+        case kUpInstallFailed: title = "更新失败";
+                               lines = { m_upDetail.empty () ? std::string ("更新失败") : m_upDetail,
+                                         "当前版本仍可正常使用；也可打开发布页手动下载" }; break;
+        case kUpInstalled: title = "更新完成"; lines = { "已更新到 v" + m_upVersion, "重启 MuseScore 后生效" }; break;
+        default: title = "检查更新";
+                 if (!m_upDetail.empty ()) lines.push_back (m_upDetail);
+                 lines.push_back (std::string ("当前版本 v") + ap::kPluginVersion);
+                 lines.push_back ("点「检测更新」查看是否有新版本"); break;
+    }
+
+    drawText (xd, m_upPopupBox.x + 16, m_upPopupBox.y + 8 + m_font->ascent,
+              title.c_str (), xc (CText), m_fontBold);
+    int y = m_upPopupBox.y + 32;
+    for (const std::string& l : lines)
+    {
+        drawText (xd, m_upPopupBox.x + 16, y + m_fontSmall->ascent,
+                  l.c_str (), xc (CTextDim), m_fontSmall);
+        y += 20;
+    }
+
+    for (const UpPopupBtn& b : m_upPopupBtns)
+    {
+        fillRect (m_pixmap, b.rc, px (CWhite));
+        frameRect (m_pixmap, b.rc, px (CBtnEdge));
+        const char* label = (b.action == 1) ? "检测更新"
+                          : (b.action == 2) ? "下载更新"
+                          : (b.action == 3) ? "打开发布页" : "关闭";
+        drawTextCentered (xd, b.rc, label, xc (CText), m_fontSmall);
+    }
+}
+
+bool X11View::onUpdatePopupClick (int x, int y, unsigned state)
+{
+    (void) state;
+    if (!m_upPopupVisible) return false;
+    layoutUpdatePopup ();
+    for (const UpPopupBtn& b : m_upPopupBtns)
+    {
+        const Rect hit { b.rc.x - 2, b.rc.y - 2, b.rc.w + 4, b.rc.h + 4 };
+        if (!hit.hit (x, y)) continue;
+        if (b.action == 1) startUpdateCheck (false);
+        else if (b.action == 2) startUpdateDownload ();
+        else if (b.action == 3)
+        {
+            const pid_t mid = ::fork ();
+            if (mid == 0)
+            {
+                const pid_t child = ::fork ();
+                if (child == 0)
+                {
+                    ::setsid ();
+                    ::execlp ("xdg-open", "xdg-open", ap::update::kReleasesPageUrl, nullptr);
+                    ::execlp ("gio", "gio", "open", ap::update::kReleasesPageUrl, nullptr);
+                    ::_exit (127);
+                }
+                ::_exit (0);
+            }
+            if (mid > 0) { int st = 0; ::waitpid (mid, &st, 0); }
+        }
+        else closeUpdatePopup ();
+        return true;
+    }
+    if (m_upState != kUpDownloading && m_upState != kUpInstalling)
+        closeUpdatePopup ();
+    return true;
+}
+
 void X11View::onButtonPress (int x, int y, unsigned state)
 {
+    // 更新浮层最先：它可见时任何点击都交给它（下载中不许点外面关掉）
+    if (onUpdatePopupClick (x, y, state))
+        return;
+
     // 拍号设置弹层是模态的：它可见时任何点击都先交给它
     //（点按钮 = 应用；点面板外 = 关闭）。不是弹层时它返回 false，落到下面。
-    if (onTimeSigPopupClick (x, y))
+    if (onTimeSigPopupClick (x, y, state))
         return;
 
     // 使用指南铺满整块面板，任何点击都只表示「知道了」。
@@ -2051,6 +2707,7 @@ void X11View::onButtonPress (int x, int y, unsigned state)
     int id = ID_NONE;
     if (rOpenBtn.hit (x, y))     id = ID_OPEN;
     else if (rHelpBtn.hit (x, y)) id = ID_HELP;
+    else if (rUpdateBtn.hit (x, y)) id = ID_UPDATE;
     else if (rZoomOut.hit (x, y)) id = ID_ZOOM_OUT;
     else if (rZoomIn.hit (x, y))  id = ID_ZOOM_IN;
     else if (rZoomFit.hit (x, y)) id = ID_ZOOM_FIT;
@@ -2120,7 +2777,7 @@ void X11View::onMotion (int x, int y, unsigned state)
     // hover 高亮
     // 使用指南 / 拍号弹层挡在上面时不做任何悬停高亮 —— 否则鼠标划过会看到底下的
     // 按钮隔着说明文字亮起来，像是说明本身就是个按钮。
-    if (m_helpVisible || m_tsPopupVisible)
+    if (m_helpVisible || m_tsPopupVisible || m_upPopupVisible)
     {
         if (m_hotId != ID_NONE)
         {
@@ -2133,6 +2790,7 @@ void X11View::onMotion (int x, int y, unsigned state)
     int id = ID_NONE;
     if (rOpenBtn.hit (x, y))     id = ID_OPEN;
     else if (rHelpBtn.hit (x, y)) id = ID_HELP;
+    else if (rUpdateBtn.hit (x, y)) id = ID_UPDATE;
     else if (rZoomOut.hit (x, y)) id = ID_ZOOM_OUT;
     else if (rZoomIn.hit (x, y))  id = ID_ZOOM_IN;
     else if (rZoomFit.hit (x, y)) id = ID_ZOOM_FIT;
@@ -2268,6 +2926,9 @@ void X11View::actionFor (int id)
         case ID_HELP:
             toggleHelp ();
             break;
+        case ID_UPDATE:
+            toggleUpdatePopup ();
+            break;
         case ID_GRID:
             m_showGrid = !m_showGrid;
             break;
@@ -2325,17 +2986,31 @@ void X11View::zoomFit ()
         return;
     markUserScrolling ();
     const double dur = m_backend->durationSec ();
-    m_viewStart = 0.0;
-    m_viewSpan = dur > 0.0 ? dur : 8.0;
+    const double lo  = viewMinSec ();
+    m_viewStart = (dur > 0.0) ? lo : 0.0;
+    m_viewSpan  = (dur > 0.0) ? (dur - lo) : 8.0;
+}
+
+// 视野左界：负偏移时第 1 小节（起始偏移处）在音频 0 秒左侧，视野必须能滚过去，
+// 否则「调完偏移看不到第 1 小节」。负区没有波形（空底），网格/拍号条照画。
+double X11View::viewMinSec () const
+{
+    if (!m_backend) return 0.0;
+    const double off = static_cast<double> (m_backend->offsetSec ());
+    return (off < 0.0) ? off : 0.0;
 }
 
 void X11View::clampView ()
 {
     const double dur = m_backend ? m_backend->durationSec () : 0.0;
-    if (m_viewStart < 0.0)
-        m_viewStart = 0.0;
-    if (dur > 0.0 && m_viewStart > dur)
-        m_viewStart = dur;
+    if (dur <= 0.0) { m_viewStart = 0.0; return; }
+    const double lo = viewMinSec ();
+    if (m_viewStart < lo)
+        m_viewStart = lo;
+    if (m_viewStart + m_viewSpan > dur)
+        m_viewStart = dur - m_viewSpan;
+    if (m_viewStart < lo)
+        m_viewStart = lo;
 }
 
 // 把视野挪到 sec 处 —— 播放头落在画面 25% 的位置（与 macOS / Windows 端同一规则）。
@@ -2445,10 +3120,12 @@ void X11View::syncTimeSigFromBackend ()
 void X11View::applyDefaultView ()
 {
     const double dur = m_backend->durationSec ();
-    if (dur > 0.0 && dur <= kDefaultViewSpanSec)
+    const double lo  = viewMinSec ();
+    const double total = dur - lo;
+    if (dur > 0.0 && total <= kDefaultViewSpanSec)
     {
-        m_viewStart = 0.0;                  // 本来就短，直接全览
-        m_viewSpan  = dur;
+        m_viewStart = lo;                    // 本来就短，直接全览
+        m_viewSpan  = total;
     }
     else
     {

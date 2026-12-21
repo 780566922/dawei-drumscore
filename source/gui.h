@@ -50,6 +50,10 @@ using Steinberg::IPlugView;
 //------------------------------------------------------------------------------
 inline constexpr const char* kBrandHomeUrl = "https://space.bilibili.com/65320474";
 
+// 插件版本号（界面「检测更新」显示 / 比较用）。
+// ⚠️ 改版本时与 build.sh / CMakeLists / aplaysdk.cpp / plugin.mm / make_pkg.sh 等一起改。
+inline constexpr const char* kPluginVersion = "1.2.8";
+
 //------------------------------------------------------------------------------
 // 拍号变化（按小节覆盖）与共用的小节推进算法
 //
@@ -67,6 +71,15 @@ struct TimeSigChange
     int denom = 4;   ///< 分母 M（以几分音符为一拍；2/4/8/16）
 };
 
+/// BPM 变化（按小节覆盖，独立于拍号变化）。
+/// 语义与拍号变化一致：从第 bar 小节起生效（默认速度 = 全局 BPM，相当于
+/// 「第 1 小节的初始速度」），一直持续到下一个变化点。
+struct TempoChange
+{
+    int    bar = 1;     ///< 从第几小节（显示小节号，1 起）开始生效
+    double bpm = 120.0; ///< 每分钟四分音符数
+};
+
 /// 一个小节的网格几何（时间轴与音频同一坐标系：第 1 小节起点 = 起始偏移）
 struct BarMark
 {
@@ -76,7 +89,15 @@ struct BarMark
     int    beats    = 4;
     int    denom    = 4;
     bool   changed  = false;  ///< 该小节是不是拍号变化点
+    double bpm      = 120.0;  ///< 该小节生效的 BPM（含 BPM 变化点之后的沿用值）
+    bool   bpmChanged = false; ///< 该小节是不是 BPM 变化点
 };
+
+/// BPM 合法区间（与全局 BPM 输入/后端钳制一致）。
+inline double normalizeTempoBpm (double bpm, double fallback)
+{
+    return (bpm >= 20.0 && bpm <= 400.0) ? bpm : fallback;
+}
 
 /// 拍号分母只允许这几个值；其余一律回落到 fallback。
 inline int normalizeBeatDenom (int denom, int fallback)
@@ -91,13 +112,14 @@ inline int normalizeBeatsPerBar (int beats, int fallback)
 }
 
 // 逐小节推进，生成覆盖 [minSec, maxSec] 的小节表（按 startSec 升序）。
-//   · 第 1 小节起点 = offsetSec，之后每小节按【当时生效】的拍号各自累加；
-//   · changes 必须按 bar 升序（后端返回时已保证）；
-//   · 第 1 小节之前（小节号 <= 0）一律用默认拍号 —— 变化只可能从第 1 小节起。
-// quarterSec = 一个四分音符的时长 = 60 / BPM。
+//   · 第 1 小节起点 = offsetSec，之后每小节按【当时生效】的拍号与 BPM 各自累加；
+//   · changes / bpmChanges 必须按 bar 升序（后端返回时已保证）；
+//   · 第 1 小节之前（小节号 <= 0）一律用默认拍号/速度 —— 变化只可能从第 1 小节起。
+// quarterSec = 一个四分音符的时长 = 60 / 全局BPM（BPM 变化点会按小节覆盖它）。
 inline void buildBars (double minSec, double maxSec, double offsetSec, double quarterSec,
                        int defBeats, int defDenom,
                        const std::vector<TimeSigChange>& changes,
+                       const std::vector<TempoChange>& bpmChanges,
                        std::vector<BarMark>& out)
 {
     out.clear ();
@@ -107,24 +129,40 @@ inline void buildBars (double minSec, double maxSec, double offsetSec, double qu
     defDenom = normalizeBeatDenom (defDenom, 4);
 
     const double defBeatSec = quarterSec * (4.0 / static_cast<double> (defDenom));
+    const double defBpm     = 60.0 / quarterSec;
     // 上限只是防御性的（视野已被钳制，正常远达不到）
     const int kGuard = 100000;
 
     // ---- 第 1 小节起，逐小节向后推进 ----
     int    curBeats = defBeats;
     int    curDenom = defDenom;
+    double curQuarter = quarterSec;
+    double curBpm     = defBpm;
     std::size_t ci  = 0;
+    std::size_t bi  = 0;
     double t        = offsetSec;
     for (int n = 1; t <= maxSec && n <= kGuard; ++n)
     {
         bool changed = false;
-        // 把所有「起小节 <= 当前小节」的变化都吃掉（ci 只前进，n 单调递增）
+        bool bpmChanged = false;
+        // 把所有「起小节 <= 当前小节」的变化都吃掉（ci/bi 只前进，n 单调递增）
         while (ci < changes.size () && changes[ci].bar <= n)
         {
             curBeats = normalizeBeatsPerBar (changes[ci].beats, defBeats);
             curDenom = normalizeBeatDenom (changes[ci].denom, defDenom);
             if (changes[ci].bar == n) changed = true;
             ++ci;
+        }
+        while (bi < bpmChanges.size () && bpmChanges[bi].bar <= n)
+        {
+            const double b = bpmChanges[bi].bpm;
+            if (b > 0.0 && b <= 1000.0)
+            {
+                curBpm     = b;
+                curQuarter = 60.0 / b;
+            }
+            if (bpmChanges[bi].bar == n) bpmChanged = true;
+            ++bi;
         }
         if (t >= minSec)
         {
@@ -133,15 +171,17 @@ inline void buildBars (double minSec, double maxSec, double offsetSec, double qu
             m.startSec = t;
             m.beats    = curBeats;
             m.denom    = curDenom;
-            m.beatSec  = quarterSec * (4.0 / static_cast<double> (curDenom));
+            m.beatSec  = curQuarter * (4.0 / static_cast<double> (curDenom));
             m.changed  = changed;
+            m.bpm      = curBpm;
+            m.bpmChanged = bpmChanged;
             out.push_back (m);
         }
         // ⚠️ 即便本小节不在视野内也必须继续累加 —— 否则后面小节的起点全错
-        t += quarterSec * (4.0 / static_cast<double> (curDenom)) * curBeats;
+        t += curQuarter * (4.0 / static_cast<double> (curDenom)) * curBeats;
     }
 
-    // ---- 第 1 小节之前：默认拍号向前铺（小节号 0, -1, -2 …）----
+    // ---- 第 1 小节之前：默认拍号/速度向前铺（小节号 0, -1, -2 …）----
     t = offsetSec;
     for (int k = 0; k >= -kGuard; --k)
     {
@@ -154,11 +194,24 @@ inline void buildBars (double minSec, double maxSec, double offsetSec, double qu
         m.denom    = defDenom;
         m.beatSec  = defBeatSec;
         m.changed  = false;
+        m.bpm      = defBpm;
+        m.bpmChanged = false;
         out.push_back (m);
     }
 
     std::sort (out.begin (), out.end (),
                [] (const BarMark& a, const BarMark& b) { return a.startSec < b.startSec; });
+}
+
+/// 兼容重载：没有 BPM 变化表（全曲一个速度）。
+inline void buildBars (double minSec, double maxSec, double offsetSec, double quarterSec,
+                       int defBeats, int defDenom,
+                       const std::vector<TimeSigChange>& changes,
+                       std::vector<BarMark>& out)
+{
+    static const std::vector<TempoChange> kNoTempoChanges;
+    buildBars (minSec, maxSec, offsetSec, quarterSec, defBeats, defDenom,
+               changes, kNoTempoChanges, out);
 }
 
 
@@ -258,6 +311,22 @@ public:
         }
         /// 取消第 bar 小节处的拍号变化（该小节改回沿用最近一次的拍号）。
         virtual void clearTimeSigChange (int bar) { (void) bar; }
+
+        //---- BPM 变化（按小节覆盖；与拍号变化各管各的）----------------------------
+        // 语义与拍号变化完全同构：全局 BPM 当作第 1 小节的初始速度，往后持续，
+        // 直到某个变化点。与上方拍号三接口一样：基类默认实现 = 「没有任何变化」，
+        // ⚠️ 真正的后端必须在 StableBackend 里转发（漏转发 = 静默失效，见 MEMORY 铁律 20）。
+        virtual void getBpmChanges (std::vector<TempoChange>& out) const
+        {
+            out.clear ();
+        }
+        /// 设置「从第 bar 小节起改用 bpm」。
+        virtual void setBpmChange (int bar, double bpm)
+        {
+            (void) bar; (void) bpm;
+        }
+        /// 取消第 bar 小节处的 BPM 变化。
+        virtual void clearBpmChange (int bar) { (void) bar; }
 
         //---- 实时健康探针（可选实现，默认 0）------------------------------------
         // 「音频线程因抢不到播放器的锁而整块丢弃音频」的累计次数。

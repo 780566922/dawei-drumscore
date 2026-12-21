@@ -154,6 +154,7 @@ if(WIN32)
     target_link_libraries(DaweiDrumScore PRIVATE
         mfplat mfreadwrite mfuuid
         dbghelp
+        winhttp
         ole32 oleaut32 uuid
         user32 gdi32 comctl32 comdlg32 shell32)
 elseif(APPLE)

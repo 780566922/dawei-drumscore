@@ -44,15 +44,21 @@
 //   点一下铺满整个面板、点任意处关闭（见 HelpOverlayView）。
 //==============================================================================
 #include "gui.h"
+#include "update.h"
 
 #include "crashguard.h"
 
 #import <Cocoa/Cocoa.h>
 #import <AppKit/AppKit.h>
 
+#include <dlfcn.h>
+
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
 
 using namespace Steinberg;
 
@@ -166,6 +172,8 @@ struct WaveState
 @class WaveformView;
 @class HelpOverlayView;   // 定义在文件后半段（用覆盖层做使用指南，见 HelpOverlayView）
 @class TimeSigPopupView;  // 定义在文件后半段（拍号设置覆盖层）
+@class UpdatePopupView;   // 定义在文件后半段（检测更新浮层）
+@class UpdateManager;     // 定义在文件后半段（检测更新 / 下载 / 安装）
 
 // 波形视图 → 面板的回调（面板是父视图，生命期必比子视图长）
 @protocol WavePanel <NSObject>
@@ -193,6 +201,8 @@ struct PanelState
     NSButton* playBtn = nil;
     HelpOverlayView* helpOverlay = nil;   ///< 覆盖整块面板的使用指南（默认隐藏）
     TimeSigPopupView* tsPopup    = nil;   ///< 拍号设置覆盖层（默认隐藏）
+    UpdatePopupView* upPopup     = nil;   ///< 检测更新浮层（默认隐藏）
+    NSButton* updateBtn          = nil;   ///< 顶部「更新」入口（有新版时显示红点）
     NSTimer* timer = nil;
     bool timelineLogged = false;     ///< 宿主时间轴信息只记一次日志
     bool beatsUserSet = false;       ///< 用户手动改过拍号后就不再自动跟随乐谱
@@ -286,8 +296,10 @@ static void visibleBarsFor (ap::PlugView::Backend* b, double viewStart, double v
     const GridInfo g = gridInfoFor (b);
     std::vector<ap::TimeSigChange> changes;
     b->getTimeSigChanges (changes);
+    std::vector<ap::TempoChange> bpmChanges;
+    b->getBpmChanges (bpmChanges);
     ap::buildBars (viewStart, viewStart + viewLen, (double) b->offsetSec (), g.quarter,
-                   g.beats, g.denom, changes, out);
+                   g.beats, g.denom, changes, bpmChanges, out);
 }
 
 //------------------------------------------------------------------------------
@@ -305,7 +317,9 @@ struct TsBox
     int     bar   = 1;
     int     beats = 4;
     int     denom = 4;
-    bool    changed = false;
+    bool    changed = false;      ///< 拍号变化点（整块橙色）
+    double  bpm   = 120.0;        ///< 该小节生效的 BPM
+    bool    bpmChanged = false;   ///< BPM 变化点（右上角橙色小圆点）
 };
 
 static void layoutTsBoxes (const std::vector<ap::BarMark>& bars, NSRect full,
@@ -330,11 +344,17 @@ static void layoutTsBoxes (const std::vector<ap::BarMark>& bars, NSRect full,
         const CGFloat w  = std::max<CGFloat> (26.0, tw + 10.0);
 
         TsBox b;
-        b.rect    = NSMakeRect (x - w / 2.0, boxY, w, kTsBoxH);
+        // 画面最左端的方块（例如负偏移时的第 1 小节）若一半露在画面外，往里挪到完整可见
+        CGFloat boxX = x - w / 2.0;
+        if (boxX < NSMinX (full) + 1.0) boxX = NSMinX (full) + 1.0;
+        if (boxX + w > NSMaxX (full) - 1.0) boxX = NSMaxX (full) - 1.0 - w;
+        b.rect    = NSMakeRect (boxX, boxY, w, kTsBoxH);
         b.bar     = m.bar;
         b.beats   = m.beats;
         b.denom   = m.denom;
         b.changed = m.changed;
+        b.bpm     = m.bpm;
+        b.bpmChanged = m.bpmChanged;
 
         if (b.rect.origin.x < lastRight + kTsBoxGap) continue;   // 挤不下 → 跳过
         if (b.rect.origin.x > NSMaxX (full)) break;
@@ -465,31 +485,44 @@ static ap::PlugView::Backend* safeBackend (ap::PlugView::Backend* b)
 
 //------------------------------------------------------------------------------
 // 视野钳制：始终保证 [viewStart, viewStart+viewLen] 有内容且合法
+//
+// 视野左界【允许到网格起点以前】：负偏移时第 1 小节（= offsetSec）落在音频 0 秒
+// 左侧，若视野被锁在 [0, 时长] 内就永远看不到它。下限 = min(0, offsetSec)；
+// 负区没有波形（画空底），网格、拍号条、小节号照常绘制。
 //------------------------------------------------------------------------------
+- (double)viewMinSec
+{
+    const double off = _st->backend->offsetSec ();
+    return (off < 0.0) ? (double) off : 0.0;
+}
+
 - (void)clampView
 {
     const double dur = _st->backend->durationSec ();
     if (dur <= 0.0) { _st->viewStart = 0.0; _st->viewLen = 0.0; return; }
 
-    if (!(_st->viewLen > 0.0) || _st->viewLen > dur)
+    const double lo    = [self viewMinSec];
+    const double total = dur - lo;   // 可看总时长 = 音频 + 左侧网格区
+    if (!(_st->viewLen > 0.0) || _st->viewLen > total)
     {
-        _st->viewStart = 0.0;
-        _st->viewLen = dur;
+        _st->viewStart = lo;
+        _st->viewLen = total;
         return;
     }
     const double kMinSpan = 0.05;              // 最多放大到看 50ms
     if (_st->viewLen < kMinSpan) _st->viewLen = kMinSpan;
 
-    if (_st->viewLen >= dur) { _st->viewStart = 0.0; _st->viewLen = dur; return; }
-    if (_st->viewStart < 0.0) _st->viewStart = 0.0;
+    if (_st->viewLen >= total) { _st->viewStart = lo; _st->viewLen = total; return; }
+    if (_st->viewStart < lo) _st->viewStart = lo;
     if (_st->viewStart > dur - _st->viewLen) _st->viewStart = dur - _st->viewLen;
 }
 
 - (void)fitAll
 {
     const double dur = _st->backend->durationSec ();
-    _st->viewStart = 0.0;
-    _st->viewLen = (dur > 0.0) ? dur : 0.0;
+    const double lo  = [self viewMinSec];
+    _st->viewStart = (dur > 0.0) ? lo : 0.0;
+    _st->viewLen = (dur > 0.0) ? (dur - lo) : 0.0;
     [self refreshPeaks];
 }
 
@@ -582,7 +615,7 @@ static ap::PlugView::Backend* safeBackend (ap::PlugView::Backend* b)
     const double dur = _st->backend->durationSec ();
     if (dur <= 0.0) return;
     if (!(spanSec > 0.0)) return;
-    if (spanSec > dur) { [self fitAll]; return; }
+    if (spanSec > dur - [self viewMinSec]) { [self fitAll]; return; }
     _st->viewStart = startSec;
     _st->viewLen = spanSec;
     [self clampView];
@@ -817,6 +850,17 @@ static ap::PlugView::Backend* safeBackend (ap::PlugView::Backend* b)
         [label drawAtPoint:NSMakePoint (NSMidX (b.rect) - ts.width / 2.0,
                                         NSMidY (b.rect) - ts.height / 2.0)
             withAttributes:a];
+
+        // BPM 变化点：方块右上角一个小圆点（独立于拍号变化的整块橙色）
+        if (b.bpmChanged)
+        {
+            if (b.changed)
+                [[NSColor colorWithCalibratedWhite:0.12 alpha:1.0] setFill];
+            else
+                [[NSColor colorWithCalibratedRed:0.98 green:0.68 blue:0.20 alpha:1.0] setFill];
+            [[NSBezierPath bezierPathWithOvalInRect:
+                NSMakeRect (NSMaxX (b.rect) - 5.0, NSMinY (b.rect) + 1.0, 4.0, 4.0)] fill];
+        }
     }
 }
 
@@ -1438,7 +1482,7 @@ namespace ap { void openBrandHome (); }
         @"",
         @"#2  填速度：先填 BPM 和拍号（如 120、4/4），网格小节线才会",
         @"     跟谱子的小节对上。留空 = 自动：跟着乐谱走，乐谱没给就 120。",
-        @"     谱子中途换拍号时，点波形顶部的拍号块改那一小节（选回原值即取消）。",
+        @"     谱子中途换拍号或变速时，点顶部拍号块改这一小节（选回原值即取消）。",
         @"",
         @"#3  对拍子：按住 ⌘（或 ⌥）在波形上左右拖网格，把「1」那条",
         @"     小节线拖到音乐的第一拍上（对准波形里的鼓点）。⇧ 拖 = 微调，",
@@ -1489,7 +1533,7 @@ namespace ap { void openBrandHome (); }
 struct TsBtn
 {
     NSRect rect  = NSZeroRect;
-    int    kind  = 0;   ///< 0 = 分子选项，1 = 分母选项，2 = 取消该小节的变化
+    int    kind  = 0;   ///< 0 分子，1 分母，2 BPM −，3 BPM ＋，4 取消拍号变化，5 取消速度变化
     int    value = 0;   ///< 分子 / 分母的取值
 };
 
@@ -1498,8 +1542,11 @@ struct TsPopupState
     int    bar       = 1;
     int    beats     = 4;
     int    denom     = 4;
-    bool   hasChange = false;
+    bool   hasChange = false;      ///< 该小节有拍号变化
+    double bpm       = 120.0;      ///< 该小节生效的 BPM
+    bool   bpmHasChange = false;   ///< 该小节有 BPM 变化
     NSRect box       = NSZeroRect;
+    NSRect bpmBox    = NSZeroRect; ///< 速度数值框（自绘）
     std::vector<TsBtn> btns;
 };
 
@@ -1507,6 +1554,8 @@ struct TsPopupState
 @protocol TimeSigPopupDelegate <NSObject>
 - (void)timeSigPopupApplyBar:(int)bar beats:(int)beats denom:(int)denom;
 - (void)timeSigPopupRemoveBar:(int)bar;
+- (void)timeSigPopupApplyBpm:(double)bpm bar:(int)bar;
+- (void)timeSigPopupRemoveBpmBar:(int)bar;
 - (void)timeSigPopupClosed;
 @end
 
@@ -1516,6 +1565,7 @@ static const int kTsDenomChoices[] = { 2, 4, 8, 16 };
 
 static const CGFloat kTsPopupHeadH = 30.0;   ///< 标题行高
 static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
+static const CGFloat kTsPopupHintH = 18.0;   ///< 底部提示行高
 
 @interface TimeSigPopupView : NSView
 {
@@ -1523,7 +1573,8 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
     __weak id<TimeSigPopupDelegate> _delegate;
 }
 - (instancetype)initWithDelegate:(id<TimeSigPopupDelegate>)d;
-- (void)showForBar:(int)bar beats:(int)beats denom:(int)denom hasChange:(BOOL)hasChange;
+- (void)showForBar:(int)bar beats:(int)beats denom:(int)denom hasChange:(BOOL)hasChange
+               bpm:(double)bpm bpmHasChange:(BOOL)bpmHasChange;
 @end
 
 @implementation TimeSigPopupView
@@ -1558,9 +1609,14 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
 
     const CGFloat row1W = labelW + 6.0 + nBeat  * (btnW + gap) - gap;
     const CGFloat row2W = labelW + 6.0 + nDenom * (btnW + gap) - gap;
-    const CGFloat boxW  = std::max (row1W, row2W) + padX * 2.0;
-    const CGFloat boxH  = kTsPopupHeadH + kTsPopupRowH * 2.0
-                        + (_ps->hasChange ? 26.0 : 0.0) + 14.0;
+    const CGFloat bpmBoxW = 52.0;
+    const CGFloat row3W = labelW + 6.0 + btnW + gap + bpmBoxW + gap + btnW;
+    const CGFloat boxW  = std::max (std::max (row1W, row2W), row3W) + padX * 2.0;
+
+    const int cancelCount = (_ps->hasChange ? 1 : 0) + (_ps->bpmHasChange ? 1 : 0);
+    const CGFloat cancelH = cancelCount > 0 ? 26.0 : 0.0;
+    const CGFloat boxH  = kTsPopupHeadH + kTsPopupRowH * 3.0 + kTsPopupHintH
+                        + cancelH + 10.0;
 
     const NSRect r = [self bounds];
     _ps->box = NSMakeRect (NSMidX (r) - boxW / 2.0, NSMidY (r) - boxH / 2.0, boxW, boxH);
@@ -1582,23 +1638,62 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
         _ps->btns.push_back (b);
         x += btnW + gap;
     }
-    if (_ps->hasChange)
+
+    // 第三排：速度 [−] [数值框] [＋]
+    y += kTsPopupRowH;
     {
-        y += kTsPopupRowH;
-        TsBtn b;
-        b.rect  = NSMakeRect (_ps->box.origin.x + padX, y, boxW - padX * 2.0, 22.0);
-        b.kind  = 2;
-        b.value = 0;
-        _ps->btns.push_back (b);
+        TsBtn minus;
+        minus.rect = NSMakeRect (startX, y, btnW, btnH);
+        minus.kind = 2; minus.value = 0;
+        _ps->btns.push_back (minus);
+
+        _ps->bpmBox = NSMakeRect (startX + btnW + gap, y, bpmBoxW, btnH);
+
+        TsBtn plus;
+        plus.rect = NSMakeRect (_ps->bpmBox.origin.x + bpmBoxW + gap, y, btnW, btnH);
+        plus.kind = 3; plus.value = 0;
+        _ps->btns.push_back (plus);
+    }
+
+    y += kTsPopupRowH;
+    y += kTsPopupHintH;
+    if (cancelCount > 0)
+    {
+        const CGFloat totalW = boxW - padX * 2.0;
+        if (cancelCount == 1)
+        {
+            TsBtn b;
+            b.rect  = NSMakeRect (_ps->box.origin.x + padX, y, totalW, 22.0);
+            b.kind  = _ps->hasChange ? 4 : 5;
+            b.value = 0;
+            _ps->btns.push_back (b);
+        }
+        else
+        {
+            const CGFloat w = (totalW - gap) / 2.0;
+            TsBtn b1;
+            b1.rect  = NSMakeRect (_ps->box.origin.x + padX, y, w, 22.0);
+            b1.kind  = 4;
+            b1.value = 0;
+            _ps->btns.push_back (b1);
+            TsBtn b2;
+            b2.rect  = NSMakeRect (_ps->box.origin.x + padX + w + gap, y, w, 22.0);
+            b2.kind  = 5;
+            b2.value = 0;
+            _ps->btns.push_back (b2);
+        }
     }
 }
 
 - (void)showForBar:(int)bar beats:(int)beats denom:(int)denom hasChange:(BOOL)hasChange
+               bpm:(double)bpm bpmHasChange:(BOOL)bpmHasChange
 {
     _ps->bar       = bar;
     _ps->beats     = beats;
     _ps->denom     = denom;
     _ps->hasChange = hasChange;
+    _ps->bpm       = bpm;
+    _ps->bpmHasChange = bpmHasChange;
     [self layoutButtons];
     self.hidden = NO;
     [self setNeedsDisplay:YES];
@@ -1614,8 +1709,17 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
             [_delegate timeSigPopupApplyBar:_ps->bar beats:b.value denom:_ps->denom];
         else if (b.kind == 1)
             [_delegate timeSigPopupApplyBar:_ps->bar beats:_ps->beats denom:b.value];
-        else
+        else if (b.kind == 2 || b.kind == 3)
+        {
+            // 单击 ±1；按住 ⇧ = ±5（快调）
+            const double step = (e.modifierFlags & NSEventModifierFlagShift) ? 5.0 : 1.0;
+            const double nb = _ps->bpm + (b.kind == 3 ? step : -step);
+            [_delegate timeSigPopupApplyBpm:nb bar:_ps->bar];
+        }
+        else if (b.kind == 4)
             [_delegate timeSigPopupRemoveBar:_ps->bar];
+        else
+            [_delegate timeSigPopupRemoveBpmBar:_ps->bar];
         return;
     }
     self.hidden = YES;                 // 点面板外 = 关闭
@@ -1643,6 +1747,9 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
     return NSMakePoint (-1.0, -1.0);
 }
 
+// 自测访问器：弹层当前显示的速度数值（该小节生效值）
+- (double)tsPopupBpmValue { return _ps->bpm; }
+
 - (void)drawRect:(NSRect)dirty
 {
     (void) dirty;
@@ -1661,7 +1768,7 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
     NSDictionary* titleAttrs = @{ NSFontAttributeName : [NSFont boldSystemFontOfSize:12],
                                   NSForegroundColorAttributeName :
                                       [NSColor colorWithCalibratedRed:0.98 green:0.72 blue:0.30 alpha:1.0] };
-    NSString* title = [NSString stringWithFormat:@"第 %d 小节  拍号", _ps->bar];
+    NSString* title = [NSString stringWithFormat:@"第 %d 小节  拍号 / 速度", _ps->bar];
     [title drawAtPoint:NSMakePoint (_ps->box.origin.x + 14.0, _ps->box.origin.y + 9.0)
         withAttributes:titleAttrs];
 
@@ -1674,19 +1781,55 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
     NSDictionary* selAttrs   = @{ NSFontAttributeName : [NSFont systemFontOfSize:11],
                                   NSForegroundColorAttributeName :
                                       [NSColor colorWithCalibratedWhite:0.10 alpha:1.0] };
+    NSDictionary* hintAttrs  = @{ NSFontAttributeName : [NSFont systemFontOfSize:10],
+                                  NSForegroundColorAttributeName :
+                                      [NSColor colorWithCalibratedWhite:0.48 alpha:1.0] };
 
-    // 两排的行标签
+    // 三排的行标签
     const CGFloat labelX = _ps->box.origin.x + 14.0;
-    [@"分子" drawAtPoint:NSMakePoint (labelX, _ps->box.origin.y + kTsPopupHeadH + 4.0)
+    const CGFloat row0Y  = _ps->box.origin.y + kTsPopupHeadH;
+    [@"分子" drawAtPoint:NSMakePoint (labelX, row0Y + 4.0)
           withAttributes:labelAttrs];
-    [@"分母" drawAtPoint:NSMakePoint (labelX, _ps->box.origin.y + kTsPopupHeadH + kTsPopupRowH + 4.0)
+    [@"分母" drawAtPoint:NSMakePoint (labelX, row0Y + kTsPopupRowH + 4.0)
           withAttributes:labelAttrs];
+    [@"速度" drawAtPoint:NSMakePoint (labelX, row0Y + kTsPopupRowH * 2.0 + 4.0)
+          withAttributes:labelAttrs];
+
+    // 速度数值框（该小节生效的 BPM）
+    {
+        NSBezierPath* bp = [NSBezierPath bezierPathWithRoundedRect:_ps->bpmBox xRadius:3.0 yRadius:3.0];
+        if (_ps->bpmHasChange)
+        {
+            [[NSColor colorWithCalibratedRed:0.28 green:0.20 blue:0.10 alpha:1.0] setFill];
+            [[NSColor colorWithCalibratedRed:0.98 green:0.68 blue:0.20 alpha:1.0] setStroke];
+        }
+        else
+        {
+            [[NSColor colorWithCalibratedWhite:0.22 alpha:1.0] setFill];
+            [[NSColor colorWithCalibratedWhite:0.40 alpha:1.0] setStroke];
+        }
+        [bp fill];
+        [bp setLineWidth:1.0];
+        [bp stroke];
+
+        NSString* v = [NSString stringWithFormat:@"%d", (int) (_ps->bpm + 0.5)];
+        NSSize vs = [v sizeWithAttributes:btnAttrs];
+        [v drawAtPoint:NSMakePoint (NSMidX (_ps->bpmBox) - vs.width / 2.0,
+                                    NSMidY (_ps->bpmBox) - vs.height / 2.0)
+        withAttributes:btnAttrs];
+    }
+
+    // 底部提示
+    [@"速度从本小节起生效；点 − / ＋ 调整，⇧ 一次 5" drawAtPoint:NSMakePoint (labelX, _ps->box.origin.y
+        + kTsPopupHeadH + kTsPopupRowH * 3.0 + 4.0)
+        withAttributes:hintAttrs];
 
     for (const TsBtn& b : _ps->btns)
     {
         const BOOL selected = (b.kind == 0 && b.value == _ps->beats)
                            || (b.kind == 1 && b.value == _ps->denom);
-        if (b.kind == 2)
+        const BOOL isCancel = (b.kind == 4 || b.kind == 5);
+        if (isCancel)
         {
             [[NSColor colorWithCalibratedRed:0.42 green:0.20 blue:0.20 alpha:1.0] setFill];
             [[NSColor colorWithCalibratedRed:0.62 green:0.30 blue:0.30 alpha:1.0] setStroke];
@@ -1706,9 +1849,13 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
         [p setLineWidth:1.0];
         [p stroke];
 
-        NSString*     t = (b.kind == 2) ? @"取消该小节的变化"
-                                        : [NSString stringWithFormat:@"%d", b.value];
-        NSDictionary* a = (b.kind == 2) ? btnAttrs : (selected ? selAttrs : btnAttrs);
+        NSString* t;
+        if (b.kind == 4)      t = @"取消拍号变化";
+        else if (b.kind == 5) t = @"取消速度变化";
+        else if (b.kind == 2) t = @"−";
+        else if (b.kind == 3) t = @"＋";
+        else                  t = [NSString stringWithFormat:@"%d", b.value];
+        NSDictionary* a = isCancel ? btnAttrs : (selected ? selAttrs : btnAttrs);
         NSSize        sz = [t sizeWithAttributes:a];
         [t drawAtPoint:NSMakePoint (NSMidX (b.rect) - sz.width / 2.0,
                                     NSMidY (b.rect) - sz.height / 2.0)
@@ -1719,11 +1866,841 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
 @end
 
 //------------------------------------------------------------------------------
+// 检测更新浮层（点顶部「更新」按钮弹出）
+//
+// 与拍号弹层同一套覆盖层模式：铺满面板的半透明遮罩 + 居中卡片。
+// actions：0 关闭，1 检测更新，2 下载更新，3 打开发布页。
+//------------------------------------------------------------------------------
+struct UpBtn { NSRect rect = NSZeroRect; int action = 0; };
+struct UpPopupState
+{
+    std::string title;
+    std::vector<std::string> lines;
+    NSRect box = NSZeroRect;
+    std::vector<UpBtn> btns;
+    double progress = -1.0;   ///< <0 = 不显示进度条
+};
+
+@protocol UpdatePopupDelegate <NSObject>
+- (void)updatePopupAction:(int)action;
+@end
+
+static NSString* upBtnLabel (int action)
+{
+    switch (action)
+    {
+        case 1: return @"检测更新";
+        case 2: return @"下载更新";
+        case 3: return @"打开发布页";
+        default: return @"关闭";
+    }
+}
+
+@interface UpdatePopupView : NSView
+{
+    UpPopupState* _ps;
+    __weak id<UpdatePopupDelegate> _delegate;
+}
+- (instancetype)initWithDelegate:(id<UpdatePopupDelegate>)d;
+- (void)showTitle:(NSString*)title lines:(NSArray<NSString*>*)lines
+          actions:(NSArray<NSNumber*>*)actions progress:(double)prog;
+- (void)hidePopup;
+- (BOOL)isVisible;
+- (void)updateProgress:(double)p;
+- (NSPoint)buttonMidPointForAction:(int)action;
+@end
+
+@implementation UpdatePopupView
+
+- (BOOL)isOpaque { return NO; }
+- (BOOL)isFlipped { return YES; }
+
+- (instancetype)initWithDelegate:(id<UpdatePopupDelegate>)d
+{
+    if (self = [super initWithFrame:NSZeroRect])
+    {
+        _ps = new UpPopupState ();
+        _delegate = d;
+        self.hidden = YES;
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    delete _ps;
+}
+
+- (BOOL)isVisible { return !self.hidden; }
+
+- (void)layoutContent
+{
+    _ps->btns.clear ();
+    const CGFloat padX = 16.0, lineH = 19.0, titleH = 30.0, btnH = 26.0, gap = 6.0;
+    NSDictionary* lineAttrs = @{ NSFontAttributeName : [NSFont systemFontOfSize:11] };
+    NSDictionary* titleAttrs = @{ NSFontAttributeName : [NSFont boldSystemFontOfSize:12] };
+
+    CGFloat contentW = 300.0;
+    contentW = std::max (contentW, (CGFloat) [[NSString stringWithUTF8String:_ps->title.c_str ()]
+                        sizeWithAttributes:titleAttrs].width + 4.0);
+    for (const std::string& l : _ps->lines)
+        contentW = std::max (contentW, (CGFloat) [[NSString stringWithUTF8String:l.c_str ()]
+                            sizeWithAttributes:lineAttrs].width + 4.0);
+
+    const int nBtn = (int) _ps->btns.size ();
+    const CGFloat progH = (_ps->progress >= 0.0) ? 12.0 : 0.0;
+    const CGFloat btnsTotalW = nBtn * 96.0 + (nBtn > 1 ? (nBtn - 1) * gap : 0.0);
+    contentW = std::max (contentW, btnsTotalW);
+
+    const CGFloat boxW = contentW + padX * 2.0;
+    const CGFloat boxH = titleH + _ps->lines.size () * lineH + progH
+                       + (nBtn > 0 ? 26.0 + btnH : 0.0) + 14.0;
+
+    const NSRect r = [self bounds];
+    _ps->box = NSMakeRect (NSMidX (r) - boxW / 2.0, NSMidY (r) - boxH / 2.0, boxW, boxH);
+
+    if (nBtn > 0)
+    {
+        const CGFloat y = _ps->box.origin.y + boxH - 14.0 - btnH;
+        const CGFloat totalW = nBtn * 96.0 + (nBtn - 1) * gap;
+        CGFloat x = NSMidX (_ps->box) - totalW / 2.0;
+        // 按钮顺序按传入顺序；补上 rect
+        for (int i = 0; i < nBtn; ++i)
+        {
+            UpBtn b;
+            b.rect = NSMakeRect (x, y, 96.0, btnH);
+            x += 96.0 + gap;
+            _ps->btns.push_back (b);
+        }
+    }
+}
+
+- (void)showTitle:(NSString*)title lines:(NSArray<NSString*>*)lines
+          actions:(NSArray<NSNumber*>*)actions progress:(double)prog
+{
+    _ps->title = title ? [title UTF8String] : "";
+    _ps->lines.clear ();
+    for (NSString* l in lines)
+        if (l) _ps->lines.push_back ([l UTF8String]);
+    _ps->btns.clear ();
+    for (NSNumber* a in actions)
+    {
+        UpBtn b;
+        b.action = [a intValue];
+        _ps->btns.push_back (b);
+    }
+    _ps->progress = prog;
+    [self layoutContent];
+    self.hidden = NO;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)hidePopup
+{
+    self.hidden = YES;
+}
+
+- (void)updateProgress:(double)p
+{
+    _ps->progress = p;
+    [self setNeedsDisplay:YES];
+}
+
+- (NSPoint)buttonMidPointForAction:(int)action
+{
+    for (const UpBtn& b : _ps->btns)
+        if (b.action == action)
+            return NSMakePoint (NSMidX (b.rect), NSMidY (b.rect));
+    return NSMakePoint (-1.0, -1.0);
+}
+
+- (void)mouseDown:(NSEvent*)e
+{
+    const NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+    for (const UpBtn& b : _ps->btns)
+    {
+        if (!NSPointInRect (p, NSInsetRect (b.rect, -2.0, -2.0))) continue;
+        [_delegate updatePopupAction:b.action];
+        return;
+    }
+    // 点面板外 = 关闭（下载 / 安装中不响应外部点击）
+    if (_ps->progress >= 0.0 && _ps->progress < 1.0 && _ps->btns.size () > 0)
+    {
+        const int first = _ps->btns.front ().action;
+        if (first == 1 || first == 2)
+        {
+            // 下载中：只允许显式按钮，不许点外面关掉
+            return;
+        }
+    }
+    self.hidden = YES;
+    [_delegate updatePopupAction:0];
+}
+
+- (void)rightMouseDown:(NSEvent*)e
+{
+    (void) e;
+    self.hidden = YES;
+    [_delegate updatePopupAction:0];
+}
+
+- (void)scrollWheel:(NSEvent*)e { (void) e; }
+
+- (void)drawRect:(NSRect)dirty
+{
+    (void) dirty;
+    const NSRect r = [self bounds];
+
+    [[NSColor colorWithCalibratedWhite:0.0 alpha:0.55] setFill];
+    NSRectFill (r);
+
+    [[NSColor colorWithCalibratedWhite:0.16 alpha:1.0] setFill];
+    [[NSColor colorWithCalibratedWhite:0.42 alpha:1.0] setStroke];
+    NSBezierPath* boxPath = [NSBezierPath bezierPathWithRoundedRect:_ps->box xRadius:6.0 yRadius:6.0];
+    [boxPath fill];
+    [boxPath setLineWidth:1.0];
+    [boxPath stroke];
+
+    NSDictionary* titleAttrs = @{ NSFontAttributeName : [NSFont boldSystemFontOfSize:12],
+                                  NSForegroundColorAttributeName :
+                                      [NSColor colorWithCalibratedRed:0.98 green:0.72 blue:0.30 alpha:1.0] };
+    NSDictionary* lineAttrs  = @{ NSFontAttributeName : [NSFont systemFontOfSize:11],
+                                  NSForegroundColorAttributeName :
+                                      [NSColor colorWithCalibratedWhite:0.86 alpha:1.0] };
+
+    NSString* title = [NSString stringWithUTF8String:_ps->title.c_str ()];
+    [title drawAtPoint:NSMakePoint (_ps->box.origin.x + 16.0, _ps->box.origin.y + 9.0)
+        withAttributes:titleAttrs];
+
+    CGFloat y = _ps->box.origin.y + 34.0;
+    for (const std::string& l : _ps->lines)
+    {
+        NSString* s = [NSString stringWithUTF8String:l.c_str ()];
+        [s drawAtPoint:NSMakePoint (_ps->box.origin.x + 16.0, y) withAttributes:lineAttrs];
+        y += 19.0;
+    }
+
+    if (_ps->progress >= 0.0)
+    {
+        const CGFloat padX = 16.0;
+        const CGFloat w = NSWidth (_ps->box) - padX * 2.0;
+        NSRect bar = NSMakeRect (_ps->box.origin.x + padX, y + 2.0, w, 8.0);
+        [[NSColor colorWithCalibratedWhite:0.28 alpha:1.0] setFill];
+        [NSBezierPath fillRect:bar];
+        const CGFloat fw = w * std::max (0.0, std::min (1.0, _ps->progress));
+        if (fw > 0.0)
+        {
+            [[NSColor colorWithCalibratedRed:0.98 green:0.68 blue:0.20 alpha:1.0] setFill];
+            [NSBezierPath fillRect:NSMakeRect (bar.origin.x, bar.origin.y, fw, bar.size.height)];
+        }
+        y += 12.0;
+    }
+
+    NSDictionary* btnAttrs = @{ NSFontAttributeName : [NSFont systemFontOfSize:11],
+                                NSForegroundColorAttributeName :
+                                    [NSColor colorWithCalibratedWhite:0.92 alpha:1.0] };
+    for (const UpBtn& b : _ps->btns)
+    {
+        [[NSColor colorWithCalibratedWhite:0.30 alpha:1.0] setFill];
+        [[NSColor colorWithCalibratedWhite:0.46 alpha:1.0] setStroke];
+        NSBezierPath* p = [NSBezierPath bezierPathWithRoundedRect:b.rect xRadius:4.0 yRadius:4.0];
+        [p fill];
+        [p setLineWidth:1.0];
+        [p stroke];
+
+        NSString* t = upBtnLabel (b.action);
+        NSSize sz = [t sizeWithAttributes:btnAttrs];
+        [t drawAtPoint:NSMakePoint (NSMidX (b.rect) - sz.width / 2.0,
+                                    NSMidY (b.rect) - sz.height / 2.0)
+        withAttributes:btnAttrs];
+    }
+}
+
+@end
+
+//------------------------------------------------------------------------------
+// 检测更新管理器：检查 GitHub 最新版 → 下载（镜像优先）→ 校验 → 安装 → 失败回滚
+// 状态常量与 UpdatePopupView 的按钮动作编号共用一套含义（0/1/2/3）。
+//------------------------------------------------------------------------------
+enum
+{
+    kUpIdle = 0, kUpChecking = 1, kUpLatest = 2, kUpAvailable = 3,
+    kUpDownloading = 4, kUpDownloadFailed = 5, kUpInstalling = 6,
+    kUpInstallFailed = 7, kUpInstalled = 8
+};
+
+@protocol UpdateManagerDelegate <NSObject>
+- (void)updateManagerChanged;
+@end
+
+extern "C" void aplayBundleAnchor () {}
+
+static std::string currentBundlePath ()
+{
+    Dl_info info;
+    if (dladdr ((void*) &aplayBundleAnchor, &info) && info.dli_fname)
+    {
+        std::string p = info.dli_fname;   // .../X.vst3/Contents/MacOS/DaweiDrumScore
+        for (int i = 0; i < 3; ++i)
+        {
+            const size_t pos = p.find_last_of ('/');
+            if (pos == std::string::npos) break;
+            p.erase (pos);
+        }
+        return p;
+    }
+    return std::string ();
+}
+
+static std::string shellSingleQuote (const std::string& s)
+{
+    std::string out = "'";
+    for (char c : s)
+    {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    out += "'";
+    return out;
+}
+
+static std::string appleScriptStringEscape (const std::string& s)
+{
+    std::string out;
+    for (char c : s)
+    {
+        if (c == '\\' || c == '"') out += '\\';
+        out += c;
+    }
+    return out;
+}
+
+static int runOsascriptAdmin (const std::string& shellCmd, std::string* output)
+{
+    const std::string script = "do shell script \"" + appleScriptStringEscape (shellCmd)
+                             + "\" with administrator privileges";
+    NSTask* task = [[NSTask alloc] init];
+    task.launchPath = @"/usr/bin/osascript";
+    task.arguments  = @[ @"-e", [NSString stringWithUTF8String:script.c_str ()] ];
+    NSPipe* pipe = [NSPipe pipe];
+    task.standardOutput = pipe;
+    task.standardError  = pipe;
+    @try
+    {
+        [task launch];
+        [task waitUntilExit];
+    }
+    @catch (NSException* e)
+    {
+        if (output) *output = "无法启动安装命令";
+        return -1;
+    }
+    NSData* d = [[pipe fileHandleForReading] readDataToEndOfFile];
+    if (output)
+    {
+        NSString* s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+        *output = s ? [s UTF8String] : "";
+    }
+    return task.terminationStatus;
+}
+
+static bool fileSha256 (const std::string& path, std::string& outHex)
+{
+    FILE* f = std::fopen (path.c_str (), "rb");
+    if (!f) return false;
+    ap::update::Sha256 h;
+    char buf[65536];
+    size_t n;
+    while ((n = std::fread (buf, 1, sizeof buf, f)) > 0)
+        h.update (buf, n);
+    std::fclose (f);
+    outHex = h.finalHex ();
+    return true;
+}
+
+// 安装更新（阻塞：要等在管理员密码窗里确认）。必须在后台线程调用。
+// 失败时尽力把旧 bundle 恢复回去，返回 false 并给出原因。
+static bool installUpdateOnMac (const std::string& pkgPath, const std::string& expectedVersion,
+                                std::string& errOut)
+{
+    const std::string bundle = currentBundlePath ();
+    if (bundle.empty ())
+    {
+        errOut = "找不到当前插件所在位置";
+        return false;
+    }
+
+    NSFileManager* fm = [NSFileManager defaultManager];
+    NSString* sup = [NSSearchPathForDirectoriesInDomains (NSApplicationSupportDirectory,
+                                                          NSUserDomainMask, YES) firstObject];
+    NSString* workDir = [sup stringByAppendingPathComponent:@"DaweiDrumScore/update"];
+    NSString* backup  = [workDir stringByAppendingPathComponent:@"backup.vst3"];
+    [fm createDirectoryAtPath:workDir withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm removeItemAtPath:backup error:nil];
+    NSError* copyErr = nil;
+    if (![fm copyItemAtPath:[NSString stringWithUTF8String:bundle.c_str ()]
+                     toPath:backup error:&copyErr])
+    {
+        errOut = "无法备份当前版本，已中止更新";
+        return false;
+    }
+
+    // 用系统安装器装（与双击 .pkg 同一套流程；会弹一次管理员密码窗）
+    std::string out;
+    const std::string cmd = "/usr/sbin/installer -pkg " + shellSingleQuote (pkgPath) + " -target /";
+    const int rc = runOsascriptAdmin (cmd, &out);
+
+    // 校验新装上的版本号
+    bool verified = false;
+    if (rc == 0)
+    {
+        NSString* plist = @"/Library/Audio/Plug-Ins/VST3/大伟鼓谱MuseScore音频播放器.vst3/Contents/Info.plist";
+        NSDictionary* d = [NSDictionary dictionaryWithContentsOfFile:plist];
+        NSString* v = d[@"CFBundleShortVersionString"];
+        verified = v && [v isEqualToString:[NSString stringWithUTF8String:expectedVersion.c_str ()]];
+    }
+    if (verified)
+    {
+        [fm removeItemAtPath:backup error:nil];
+        return true;
+    }
+
+    // ---- 失败：恢复备份 ----
+    const bool existedBefore = true;   // 走到这里说明插件本来就装在这台机器上
+    if (existedBefore)
+    {
+        const std::string restore = "rm -rf " + shellSingleQuote (bundle)
+                                  + " && cp -R " + shellSingleQuote ([backup UTF8String])
+                                  + " " + shellSingleQuote (bundle);
+        runOsascriptAdmin (restore, nullptr);
+    }
+    errOut = (rc == 0) ? "安装后版本校验失败，已恢复原版本" : "安装未完成（可能取消了管理员密码），原版本已保留";
+    return false;
+}
+
+@interface UpdateManager : NSObject <NSURLSessionDataDelegate, NSURLSessionDownloadDelegate>
+{
+    __weak id<UpdateManagerDelegate> _delegate;
+}
+- (instancetype)initWithDelegate:(id<UpdateManagerDelegate>)d;
+- (void)checkSilently;
+- (void)checkNow;
+- (void)startDownload;
+- (void)resetToIdle;
+- (int)state;
+- (BOOL)hasNewVersion;
+- (double)progress;
+- (std::string)statusTitle;
+- (std::vector<std::string>)statusLines;
+- (std::vector<int>)actions;
+@end
+
+@interface UpdateManager ()
+- (void)notify;
+- (void)failCheck;
+- (void)beginCheck;
+- (void)fetchByRedirect;
+- (void)handleRelease:(const ap::update::Release&)rel;
+- (void)startNextCandidate;
+@end
+
+@implementation UpdateManager
+{
+    int _state;
+    ap::update::Release _release;
+    bool _hasRelease;
+    bool _apiDone;
+    std::string _assetUrl;
+    std::string _assetName;
+    std::string _assetSha;
+    long long _assetSize;
+    double _progress;
+    std::string _detail;
+    NSURLSession* _session;
+    NSURLSessionTask* _task;
+    NSMutableArray* _candidates;
+    NSUInteger _candidateIndex;
+    double _lastNotify;
+    std::string _expectedVersion;
+}
+
+- (instancetype)initWithDelegate:(id<UpdateManagerDelegate>)d
+{
+    if (self = [super init])
+    {
+        _delegate = d;
+        _state = kUpIdle;
+        _hasRelease = false;
+        _apiDone = false;
+        _progress = 0.0;
+        _candidates = [NSMutableArray array];
+        _candidateIndex = 0;
+        _lastNotify = 0.0;
+    }
+    return self;
+}
+
+- (void)notify
+{
+    id<UpdateManagerDelegate> d = _delegate;
+    if (d && [d respondsToSelector:@selector (updateManagerChanged)])
+        [d updateManagerChanged];
+}
+
+- (int)state { return _state; }
+- (BOOL)hasNewVersion { return _state == kUpAvailable || _state == kUpDownloading
+                            || _state == kUpInstalling || _state == kUpInstalled
+                            || _state == kUpDownloadFailed || _state == kUpInstallFailed; }
+- (double)progress { return _progress; }
+
+- (void)failCheck
+{
+    _apiDone = true;
+    _state = kUpIdle;
+    _detail = "检查更新失败（网络不可用或版本库不可达）";
+    [self notify];
+}
+
+- (void)checkSilently
+{
+    if (_state != kUpIdle && _state != kUpLatest) return;
+    [self beginCheck];
+}
+
+- (void)checkNow
+{
+    if (_state == kUpChecking || _state == kUpDownloading || _state == kUpInstalling) return;
+    [self beginCheck];
+}
+
+- (void)resetToIdle
+{
+    _state = kUpIdle;
+    [self notify];
+}
+
+- (void)beginCheck
+{
+    _state = kUpChecking;
+    _apiDone = false;
+    [self notify];
+
+    NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:[NSString stringWithUTF8String:ap::update::kLatestApiUrl]]
+                                                    cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                timeoutInterval:8.0];
+    [req setValue:@"DaweiDrumScore-Updater" forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    NSURLSessionDataTask* t = [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData* data, NSURLResponse* resp, NSError* err) {
+            NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]]
+                           ? [(NSHTTPURLResponse*) resp statusCode] : 0;
+            std::string body;
+            if (data && code >= 200 && code < 300)
+                body.assign ((const char*) data.bytes, data.length);
+            dispatch_async (dispatch_get_main_queue (), ^{
+                ap::update::Release rel;
+                if (!body.empty () && ap::update::parseLatestRelease (body, rel))
+                    [self handleRelease:rel];
+                else
+                    [self fetchByRedirect];
+            });
+        }];
+    [t resume];
+}
+
+// API 不可用（被墙 / 限流）时：跟 releases/latest 的重定向，从最终 URL 里读 tag。
+- (void)fetchByRedirect
+{
+    NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:[NSString stringWithUTF8String:ap::update::kLatestRedirectUrl]]
+                                                    cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                timeoutInterval:8.0];
+    req.HTTPMethod = @"HEAD";
+    [req setValue:@"DaweiDrumScore-Updater" forHTTPHeaderField:@"User-Agent"];
+    NSURLSessionDataTask* t = [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData* data, NSURLResponse* resp, NSError* err) {
+            (void) data;
+            std::string tag;
+            if (!err && [resp isKindOfClass:[NSHTTPURLResponse class]])
+            {
+                NSURL* u = [(NSHTTPURLResponse*) resp URL];
+                NSArray* parts = [u pathComponents];
+                NSUInteger i = [parts indexOfObject:@"tag"];
+                if (i != NSNotFound && i + 1 < parts.count)
+                    tag = [parts[i + 1] UTF8String];
+            }
+            dispatch_async (dispatch_get_main_queue (), ^{
+                if (!tag.empty ())
+                {
+                    ap::update::Release rel = ap::update::releaseFromTag (tag, ap::update::kMac);
+                    ap::update::Asset a;
+                    if (ap::update::pickUpdateAsset (rel.assets, tag, ap::update::kMac, a) == false)
+                    {
+                        // 没有 assets 列表：按约定名拼下载地址
+                        bool ok = false;
+                        a.name = ap::update::expectedAssetName (tag, ap::update::kMac, ok);
+                        a.url = "https://github.com/" + std::string (ap::update::kRepoSlug)
+                              + "/releases/download/" + tag + "/" + a.name;
+                    }
+                    [self handleRelease:rel];
+                }
+                else
+                    [self failCheck];
+            });
+        }];
+    [t resume];
+}
+
+- (void)handleRelease:(const ap::update::Release&)rel
+{
+    _release = rel;
+    _hasRelease = true;
+    if (!ap::update::isNewerVersion (rel.version, ap::kPluginVersion))
+    {
+        _state = kUpLatest;
+        [self notify];
+        return;
+    }
+    ap::update::Asset a;
+    if (ap::update::pickUpdateAsset (rel.assets, rel.tag, ap::update::kMac, a))
+    {
+        _assetUrl = a.url;
+        _assetName = a.name;
+        _assetSha = a.sha256;
+        _assetSize = a.size;
+    }
+    else
+    {
+        bool ok = false;
+        _assetName = ap::update::expectedAssetName (rel.tag, ap::update::kMac, ok);
+        _assetUrl = "https://github.com/" + std::string (ap::update::kRepoSlug)
+                  + "/releases/download/" + rel.tag + "/" + _assetName;
+        _assetSha.clear ();
+        _assetSize = 0;
+    }
+    _state = kUpAvailable;
+    [self notify];
+}
+
+- (void)startDownload
+{
+    if (_state != kUpAvailable && _state != kUpDownloadFailed) return;
+    _candidates = [NSMutableArray array];
+    for (const std::string& u : ap::update::downloadCandidates (_assetUrl))
+        [_candidates addObject:[NSString stringWithUTF8String:u.c_str ()]];
+    _candidateIndex = 0;
+    _progress = 0.0;
+    _state = kUpDownloading;
+    [self startNextCandidate];
+    [self notify];
+}
+
+- (void)startNextCandidate
+{
+    if (_candidateIndex >= [_candidates count])
+    {
+        _state = kUpDownloadFailed;
+        _detail = "下载失败（已尝试全部下载线路）";
+        [self notify];
+        return;
+    }
+    NSURL* url = [NSURL URLWithString:_candidates[_candidateIndex]];
+    _candidateIndex++;
+    NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:url
+                                                    cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                timeoutInterval:20.0];
+    [req setValue:@"DaweiDrumScore-Updater" forHTTPHeaderField:@"User-Agent"];
+    NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 20.0;
+    cfg.timeoutIntervalForResource = 1800.0;
+    _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
+    _task = [_session downloadTaskWithRequest:req];
+    [_task resume];
+}
+
+- (void)URLSession:(NSURLSession*)session downloadTask:(NSURLSessionDownloadTask*)task
+                       didWriteData:(int64_t)bytesWritten
+                  totalBytesWritten:(int64_t)totalBytesWritten
+          totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite
+{
+    (void) session; (void) task; (void) bytesWritten;
+    const double total = totalBytesExpectedToWrite > 0 ? (double) totalBytesExpectedToWrite
+                                                       : (double) std::max (_assetSize, (long long) 1);
+    const double p = std::min (1.0, (double) totalBytesWritten / total);
+    const double now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - _lastNotify < 0.08 && p < 1.0) return;
+    _lastNotify = now;
+    _progress = p;
+    dispatch_async (dispatch_get_main_queue (), ^{ [self notify]; });
+}
+
+- (void)URLSession:(NSURLSession*)session downloadTask:(NSURLSessionDownloadTask*)task
+                    didFinishDownloadingToURL:(NSURL*)location
+{
+    (void) session; (void) task;
+    NSString* dst = [NSTemporaryDirectory () stringByAppendingPathComponent:
+                     [NSString stringWithFormat:@"DaweiDrumScore-update-%@.%@",
+                      [[NSUUID UUID] UUIDString], @"pkg"]];
+    NSError* e = nil;
+    NSFileManager* fm = [NSFileManager defaultManager];
+    [fm removeItemAtPath:dst error:nil];
+    if (![fm moveItemAtURL:location toURL:[NSURL fileURLWithPath:dst] error:&e])
+    {
+        dispatch_async (dispatch_get_main_queue (), ^{
+            _state = kUpDownloadFailed;
+            _detail = "下载完成但无法保存文件";
+            [self notify];
+        });
+        return;
+    }
+    NSString* path = dst;
+    std::string shaWant = _assetSha;
+    dispatch_async (dispatch_get_global_queue (QOS_CLASS_USER_INITIATED, 0), ^{
+        std::string hex;
+        bool ok = fileSha256 ([path UTF8String], hex);
+        if (!shaWant.empty () && ok)
+        {
+            for (char& c : hex) c = (char) std::tolower ((unsigned char) c);
+            std::string want = shaWant;
+            for (char& c : want) c = (char) std::tolower ((unsigned char) c);
+            if (hex != want)
+            {
+                [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+                dispatch_async (dispatch_get_main_queue (), ^{
+                    _state = kUpDownloadFailed;
+                    _detail = "安装包校验失败（文件不完整），请重试";
+                    [self notify];
+                });
+                return;
+            }
+        }
+        dispatch_async (dispatch_get_main_queue (), ^{
+            _state = kUpInstalling;
+            _progress = 1.0;
+            [self notify];
+        });
+        std::string err;
+        const bool installed = installUpdateOnMac ([path UTF8String], _release.version, err);
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        dispatch_async (dispatch_get_main_queue (), ^{
+            if (installed)
+            {
+                _state = kUpInstalled;
+                _detail = "";
+            }
+            else
+            {
+                _state = kUpInstallFailed;
+                _detail = err;
+            }
+            [self notify];
+        });
+    });
+}
+
+- (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task
+                    didCompleteWithError:(NSError*)error
+{
+    (void) session; (void) task;
+    if (!error) return;   // 成功路径已在 didFinishDownloadingToURL 处理
+    dispatch_async (dispatch_get_main_queue (), ^{
+        [self startNextCandidate];
+    });
+}
+
+- (std::string)statusTitle
+{
+    switch (_state)
+    {
+        case kUpChecking:        return "检查更新";
+        case kUpLatest:          return "已是最新版本";
+        case kUpAvailable:       return "发现新版本 v" + _release.version;
+        case kUpDownloading:     return "正在下载 v" + _release.version;
+        case kUpDownloadFailed:  return "下载失败";
+        case kUpInstalling:      return "正在安装更新";
+        case kUpInstallFailed:   return "更新失败";
+        case kUpInstalled:       return "更新完成";
+        default:                 return "检查更新";
+    }
+}
+
+- (std::vector<std::string>)statusLines
+{
+    std::vector<std::string> v;
+    const std::string cur = std::string ("当前版本 v") + ap::kPluginVersion;
+    char buf[256];
+    switch (_state)
+    {
+        case kUpChecking:
+            v.push_back ("正在连接 GitHub 查看最新版本…");
+            break;
+        case kUpLatest:
+            v.push_back (cur);
+            v.push_back ("已是最新版本");
+            break;
+        case kUpAvailable:
+            v.push_back (cur);
+            std::snprintf (buf, sizeof buf, "新版本 v%s（%.1f MB）", _release.version.c_str (),
+                           _assetSize > 0 ? _assetSize / 1048576.0 : 0.0);
+            v.push_back (buf);
+            v.push_back ("下载完成后自动更新；失败会自动恢复原版本");
+            break;
+        case kUpDownloading:
+            std::snprintf (buf, sizeof buf, "已下载 %d%%", (int) (_progress * 100.0 + 0.5));
+            v.push_back (buf);
+            break;
+        case kUpDownloadFailed:
+            v.push_back (_detail.empty () ? "下载失败" : _detail);
+            v.push_back ("可以重试，或打开发布页手动下载");
+            break;
+        case kUpInstalling:
+            v.push_back ("即将弹出管理员密码窗口以完成安装…");
+            v.push_back ("安装后重启 MuseScore 即可看到新版本");
+            break;
+        case kUpInstallFailed:
+            v.push_back (_detail.empty () ? "更新失败" : _detail);
+            v.push_back ("当前版本仍可正常使用；也可打开发布页手动下载");
+            break;
+        case kUpInstalled:
+            v.push_back ("已更新到 v" + _release.version);
+            v.push_back ("重启 MuseScore 后生效");
+            break;
+        default:
+            if (!_detail.empty ()) v.push_back (_detail);
+            v.push_back (cur);
+            v.push_back ("点「检测更新」查看是否有新版本");
+            break;
+    }
+    return v;
+}
+
+// 当前状态对应的按钮（0 关闭，1 检测更新，2 下载更新，3 打开发布页）
+- (std::vector<int>)actions
+{
+    switch (_state)
+    {
+        case kUpIdle:           return { 1, 3 };
+        case kUpChecking:       return { 3 };
+        case kUpLatest:         return { 1, 3 };
+        case kUpAvailable:      return { 2, 3 };
+        case kUpDownloading:    return { };
+        case kUpDownloadFailed: return { 2, 3 };
+        case kUpInstalling:     return { };
+        case kUpInstallFailed:  return { 3 };
+        case kUpInstalled:      return { 0, 3 };
+        default:                return { 1, 3 };
+    }
+}
+@end
+
+//------------------------------------------------------------------------------
 // 主面板
 //------------------------------------------------------------------------------
-@interface GUIView : NSView <NSTextFieldDelegate, TimeSigPopupDelegate>
+@interface GUIView : NSView <NSTextFieldDelegate, TimeSigPopupDelegate, UpdatePopupDelegate, UpdateManagerDelegate>
 {
     PanelState* _st;
+    UpdateManager* _upManager;
 }
 - (instancetype)initWithBackend:(ap::PlugView::Backend*)b;
 - (void)stopTimer;
@@ -1754,7 +2731,13 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
 - (void)openTimeSigPopupForBar:(int)bar;          ///< 拍号条上的方块被点了
 - (void)timeSigAtBar:(int)bar beats:(int*)pb denom:(int*)pd hasChange:(BOOL*)ph;  ///< 该小节实际生效的拍号
 - (void)inheritedTimeSigAtBar:(int)bar beats:(int*)pb denom:(int*)pd;  ///< 不含本小节自身变化时的继承值
+- (void)bpmAtBar:(int)bar bpm:(double*)pb hasChange:(BOOL*)ph;         ///< 该小节实际生效的 BPM
+- (double)inheritedBpmAtBar:(int)bar;                                   ///< 不含本小节自身变化时的继承 BPM
+- (void)showTsPopupForBar:(int)bar;                                     ///< 按该小节当前状态刷新弹层
 - (void)refreshTimeSigUI;                         ///< 拍号变化后重绘波形区（拍号条 + 网格线）
+- (void)updateToggle:(id)s;                       ///< 顶部「更新」按钮
+- (void)refreshUpdateUI;                          ///< 刷新红点 / 浮层
+- (void)showUpdatePopup;                          ///< 按管理器状态重填更新浮层
 - (BOOL)hasAudioURL:(id<NSDraggingInfo>)sender;
 @end
 
@@ -1801,6 +2784,13 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
         help.font = [NSFont systemFontOfSize:11];
         help.toolTip = @"使用指南：怎么对齐、怎么播放、快捷键一览";
 
+        // 「更新」：右上角小按钮；发现新版本时标题前加一个红点提示
+        _st->updateBtn = [self button:@"更新" action:@selector (updateToggle:)];
+        _st->updateBtn.frame = NSMakeRect (400, 5, 46, 24);
+        _st->updateBtn.autoresizingMask = NSViewMinXMargin;
+        _st->updateBtn.font = [NSFont systemFontOfSize:11];
+        _st->updateBtn.toolTip = [NSString stringWithFormat:@"检查更新（当前版本 v%s）", ap::kPluginVersion];
+
         // ---- 波形 + 小节网格 ----
         _st->wave = [[WaveformView alloc] initWithBackend:safeBackend (b)];
         _st->wave.frame = NSMakeRect (14, 38, 612, 118);
@@ -1809,7 +2799,7 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
         [self addSubview:_st->wave];
         _st->wave.toolTip = @"滚轮左右平移 · ⌥滚轮缩放 · 双击全览 · "
                             @"按住拖动=平移视图 · ⌥拖动或⌘拖动=改起始偏移（配合 ⇧ 微调）· "
-                            @"点顶部拍号块=改该小节的拍号";
+                            @"点顶部拍号块=改该小节的拍号 / 速度";
 
         // ---- 时间 + 缩放 + 显示开关 ----
         _st->timeLabel = [self label:@"0:00 / 0:00" size:11 align:NSTextAlignmentLeft];
@@ -1988,6 +2978,24 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
         _st->tsPopup.frame = self.bounds;
         _st->tsPopup.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         [self addSubview:_st->tsPopup];
+
+        // ---- 检测更新浮层（最上层）----
+        _st->upPopup = [[UpdatePopupView alloc] initWithDelegate:self];
+        _st->upPopup.frame = self.bounds;
+        _st->upPopup.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [self addSubview:_st->upPopup];
+
+        // ---- 更新管理器：启动后静默检查一次（有新版只在按钮上点个红点）----
+        _upManager = [[UpdateManager alloc] initWithDelegate:self];
+        {
+            __weak GUIView* weakSelf = self;
+            dispatch_after (dispatch_time (DISPATCH_TIME_NOW, (int64_t) (2.0 * NSEC_PER_SEC)),
+                            dispatch_get_main_queue (), ^{
+                GUIView* strongSelf = weakSelf;
+                if (strongSelf)
+                    [strongSelf->_upManager checkSilently];
+            });
+        }
 
         // ---- 从后端回读已有设置（⭐ 关掉编辑器再打开时保持用户填的值）----
         [self syncControlsFromBackend];
@@ -2206,6 +3214,46 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
     if (pd) *pd = d;
 }
 
+//---- BPM 变化（与拍号变化同构，各管各的）-------------------------------------
+// 该小节【实际生效】的 BPM = 「起小节 <= bar」的最后一条变化；没有变化就用全局 BPM
+//（全局 BPM 相当于第 1 小节的初始速度）。
+- (void)bpmAtBar:(int)bar bpm:(double*)pb hasChange:(BOOL*)ph
+{
+    double b = gridInfoFor (_st->backend).bpm;
+    bool has = false;
+    std::vector<ap::TempoChange> changes;
+    _st->backend->getBpmChanges (changes);
+    for (const ap::TempoChange& c : changes)
+    {
+        if (c.bar == bar) has = true;
+        if (c.bar <= bar) b = c.bpm;
+    }
+    if (pb) *pb = b;
+    if (ph) *ph = has;
+}
+
+- (double)inheritedBpmAtBar:(int)bar
+{
+    double b = gridInfoFor (_st->backend).bpm;
+    std::vector<ap::TempoChange> changes;
+    _st->backend->getBpmChanges (changes);
+    for (const ap::TempoChange& c : changes)
+        if (c.bar < bar) b = c.bpm;
+    return b;
+}
+
+- (void)showTsPopupForBar:(int)bar
+{
+    int   beats = 4, denom = 4;
+    BOOL  has   = NO;
+    double bpm  = 120.0;
+    BOOL  bpmHas = NO;
+    [self timeSigAtBar:bar beats:&beats denom:&denom hasChange:&has];
+    [self bpmAtBar:bar bpm:&bpm hasChange:&bpmHas];
+    [_st->tsPopup showForBar:bar beats:beats denom:denom hasChange:has
+                         bpm:bpm bpmHasChange:bpmHas];
+}
+
 - (void)refreshTimeSigUI
 {
     // 拍号条与网格线都在波形视图里，重绘它即可
@@ -2222,12 +3270,8 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
 {
     if (!_st->backend->hasAudio ()) return;
 
-    int   beats = 4, denom = 4;
-    BOOL  has   = NO;
-    [self timeSigAtBar:bar beats:&beats denom:&denom hasChange:&has];
-
     _st->helpOverlay.hidden = YES;   // 别和帮助层叠在一起
-    [_st->tsPopup showForBar:bar beats:beats denom:denom hasChange:has];
+    [self showTsPopupForBar:bar];
     [self addSubview:_st->tsPopup positioned:NSWindowAbove relativeTo:nil];
 }
 
@@ -2242,23 +3286,127 @@ static const CGFloat kTsPopupRowH  = 30.0;   ///< 每排按钮占的行高
     else
         _st->backend->setTimeSigChange (bar, beats, denom);
 
-    // 面板留在屏幕上，方便连着调分子 / 分母
-    [_st->tsPopup showForBar:bar beats:beats denom:denom hasChange:!same];
+    // 面板留在屏幕上，方便连着调分子 / 分母 / 速度
+    [self showTsPopupForBar:bar];
     [self refreshTimeSigUI];
 }
 
 - (void)timeSigPopupRemoveBar:(int)bar
 {
     _st->backend->clearTimeSigChange (bar);
-    int b = 4, d = 4;
-    [self timeSigAtBar:bar beats:&b denom:&d hasChange:NULL];
-    [_st->tsPopup showForBar:bar beats:b denom:d hasChange:NO];
+    [self showTsPopupForBar:bar];
+    [self refreshTimeSigUI];
+}
+
+- (void)timeSigPopupApplyBpm:(double)bpm bar:(int)bar
+{
+    if (bpm < 20.0)  bpm = 20.0;
+    if (bpm > 400.0) bpm = 400.0;
+    bpm = std::floor (bpm + 0.5);
+
+    const double inh = std::floor ([self inheritedBpmAtBar:bar] + 0.5);
+    if (std::fabs (bpm - inh) < 0.5)
+        _st->backend->clearBpmChange (bar);              // 改回继承值 → 等于取消
+    else
+        _st->backend->setBpmChange (bar, bpm);
+
+    [self showTsPopupForBar:bar];
+    [self refreshTimeSigUI];
+}
+
+- (void)timeSigPopupRemoveBpmBar:(int)bar
+{
+    _st->backend->clearBpmChange (bar);
+    [self showTsPopupForBar:bar];
     [self refreshTimeSigUI];
 }
 
 - (void)timeSigPopupClosed
 {
     // 关闭本身不需要做什么：变化一按下按钮就已经写进后端并重绘了
+}
+
+//---- 检测更新 ----------------------------------------------------------------
+- (void)updateToggle:(id)s
+{
+    (void) s;
+    if ([_st->upPopup isVisible])
+    {
+        [_st->upPopup hidePopup];
+        return;
+    }
+    _st->helpOverlay.hidden = YES;
+    _st->tsPopup.hidden = YES;
+    [self showUpdatePopup];
+    [self refreshUpdateUI];
+    [_upManager checkNow];
+}
+
+- (void)refreshUpdateUI
+{
+    const BOOL hasNew = [_upManager hasNewVersion];
+    if (hasNew)
+    {
+        NSMutableAttributedString* t =
+            [[NSMutableAttributedString alloc] initWithString:@"● 更新"];
+        [t addAttribute:NSForegroundColorAttributeName value:[NSColor systemRedColor]
+                  range:NSMakeRange (0, 1)];
+        [t addAttribute:NSForegroundColorAttributeName value:[NSColor labelColor]
+                  range:NSMakeRange (1, 2)];
+        _st->updateBtn.attributedTitle = t;
+    }
+    else
+    {
+        _st->updateBtn.title = @"更新";
+    }
+    if ([_st->upPopup isVisible])
+        [self showUpdatePopup];
+}
+
+- (void)showUpdatePopup
+{
+    NSString* title = [NSString stringWithUTF8String:[_upManager statusTitle].c_str ()];
+    std::vector<std::string> lines = [_upManager statusLines];
+    NSMutableArray* arr = [NSMutableArray array];
+    for (const std::string& l : lines)
+        [arr addObject:[NSString stringWithUTF8String:l.c_str ()]];
+    std::vector<int> acts = [_upManager actions];
+    NSMutableArray* actArr = [NSMutableArray array];
+    for (int a : acts)
+        [actArr addObject:@(a)];
+    double prog = ([_upManager state] == kUpDownloading) ? [_upManager progress] : -1.0;
+
+    [_st->upPopup showTitle:title lines:arr actions:actArr progress:prog];
+    [self addSubview:_st->upPopup positioned:NSWindowAbove relativeTo:nil];
+}
+
+- (void)updateManagerChanged
+{
+    [self refreshUpdateUI];
+}
+
+- (void)updatePopupAction:(int)action
+{
+    switch (action)
+    {
+        case 1:
+            [_upManager checkNow];
+            [self showUpdatePopup];
+            break;
+        case 2:
+            [_upManager startDownload];
+            [self showUpdatePopup];
+            break;
+        case 3:
+        {
+            NSURL* u = [NSURL URLWithString:[NSString stringWithUTF8String:ap::update::kReleasesPageUrl]];
+            if (u) [[NSWorkspace sharedWorkspace] openURL:u];
+            break;
+        }
+        default:
+            [_st->upPopup hidePopup];
+            break;
+    }
 }
 
 //---- 网格参数 --------------------------------------------------------------

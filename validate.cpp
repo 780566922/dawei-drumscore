@@ -19,6 +19,7 @@
 // 三端共用的小节推进算法（ap::buildBars）就在这个头里。验证器只用到它的纯函数，
 // 不碰任何平台 GUI —— 这样「同一份算法」是被【真的那一份】测到的，不是副本。
 #include "gui.h"
+#include "update.h"
 
 #include <dlfcn.h>
 
@@ -258,6 +259,115 @@ int main (int argc, char** argv)
             ap::buildBars (8.0, 8.0, 0.0, 0.5, 4, 4, {}, bars);
             check ("buildBars：退化输入（四分音符时长 0 / 空区间）→ 空结果且不崩",
                    empty1 && bars.empty ());
+        }
+
+        // ⑧ BPM 变化（独立于拍号变化）：第 3 小节起 120 → 60（四分音符 0.5 → 1 秒）
+        {
+            std::vector<ap::TempoChange> bp = { { 3, 60.0 } };
+            ap::buildBars (0.0, 16.0, 0.0, 0.5, 4, 4, {}, bp, bars);
+            const ap::BarMark* b2 = nullptr;
+            const ap::BarMark* b3 = nullptr;
+            const ap::BarMark* b4 = nullptr;
+            for (const ap::BarMark& m : bars)
+            {
+                if (m.bar == 2) b2 = &m;
+                if (m.bar == 3) b3 = &m;
+                if (m.bar == 4) b4 = &m;
+            }
+            check ("buildBars：BPM 变化点起每小节变长（第 3 小节 120→60）",
+                   b2 && b3 && b4
+                       && std::fabs (b2->startSec - 2.0) < kEps
+                       && std::fabs (b3->startSec - 4.0) < kEps
+                       && std::fabs (b4->startSec - 8.0) < kEps);
+            check ("buildBars：BPM 变化只标 bpmChanged、不动 changed；新速度一路沿用",
+                   b3 && b4 && b3->bpmChanged && !b3->changed && !b4->bpmChanged
+                       && std::fabs (b3->bpm - 60.0) < kEps && std::fabs (b4->bpm - 60.0) < kEps);
+        }
+
+        // ⑨ 拍号变化 + BPM 变化同时生效（两张表独立、可叠加）
+        {
+            std::vector<TimeSigChange> ch = { { 2, 3, 4 } };
+            std::vector<ap::TempoChange> bp = { { 3, 60.0 } };
+            ap::buildBars (0.0, 20.0, 0.0, 0.5, 4, 4, ch, bp, bars);
+            const ap::BarMark* b2 = nullptr;
+            const ap::BarMark* b3 = nullptr;
+            const ap::BarMark* b4 = nullptr;
+            for (const ap::BarMark& m : bars)
+            {
+                if (m.bar == 2) b2 = &m;
+                if (m.bar == 3) b3 = &m;
+                if (m.bar == 4) b4 = &m;
+            }
+            check ("buildBars：拍号与 BPM 两张变化表独立叠加",
+                   b2 && b3 && b4
+                       && std::fabs (b2->startSec - 2.0) < kEps && b2->changed
+                       && std::fabs (b3->startSec - 3.5) < kEps
+                       && std::fabs (b3->beatSec - 1.0) < kEps   // 3/4 @60：每拍 1 秒
+                       && std::fabs (b4->startSec - 6.5) < kEps);
+        }
+
+        // ⑩ 非法 BPM（0 / 超上限）回落原速，但变化点仍标记
+        {
+            std::vector<ap::TempoChange> bp = { { 2, 0.0 } };
+            ap::buildBars (0.0, 8.0, 0.0, 0.5, 4, 4, {}, bp, bars);
+            bool ok = false;
+            bool ok3 = false;
+            for (const ap::BarMark& m : bars)
+            {
+                if (m.bar == 2) ok = (std::fabs (m.bpm - 120.0) < kEps) && m.bpmChanged
+                                     && std::fabs (m.startSec - 2.0) < kEps;
+                if (m.bar == 3) ok3 = std::fabs (m.startSec - 4.0) < kEps;
+            }
+            check ("buildBars：非法 BPM 回落原速（且变化点仍成立）", ok && ok3);
+        }
+
+        // ⑪ 负偏移 + BPM 变化：视野左界下探负区时照常生效
+        {
+            std::vector<ap::TempoChange> bp = { { 2, 60.0 } };
+            ap::buildBars (-2.0, 5.0, -2.0, 0.5, 4, 4, {}, bp, bars);
+            bool ok = false;
+            for (const ap::BarMark& m : bars)
+                if (m.bar == 2) ok = std::fabs (m.startSec - 0.0) < kEps;   // 第 1 小节 −2→0，第 2 小节 0 起 @60
+            check ("buildBars：负偏移（第 1 小节在负区）+ BPM 变化照常", ok);
+        }
+    }
+
+    //---- 0b. 检测更新的共用逻辑（update.h）----
+    std::printf ("\n[0b] 检测更新：版本比较 / Release 解析 / SHA-256\n");
+    {
+        using namespace ap::update;
+        check ("update：版本号逐段比较（1.2.9 > 1.2.8、1.2.10 > 1.2.9、同版不大于）",
+               isNewerVersion ("v1.2.9", "1.2.8") && isNewerVersion ("1.2.10", "1.2.9")
+                   && !isNewerVersion ("1.2.8", "1.2.8") && !isNewerVersion ("1.2.7", "1.2.8"));
+
+        const std::string js =
+            "{\"tag_name\":\"v1.2.9\",\"html_url\":\"https://example/r/tag/v1.2.9\","
+            "\"assets\":[{\"name\":\"DaweiDrumScore-1.2.9-Windows-Setup.exe\","
+            "\"browser_download_url\":\"https://github.com/x/releases/download/v1.2.9/a.exe\","
+            "\"size\":2658312,\"digest\":\"sha256:abcd\"}]}";
+        Release r;
+        check ("update：解析 releases/latest JSON（tag / 版本 / 资产 / digest）",
+               parseLatestRelease (js, r) && r.tag == "v1.2.9" && r.version == "1.2.9"
+                   && r.assets.size () == 1 && r.assets[0].size == 2658312
+                   && r.assets[0].sha256 == "abcd"
+                   && r.htmlUrl == "https://example/r/tag/v1.2.9");
+        Asset a;
+        check ("update：按平台选资产（Windows）",
+               pickUpdateAsset (r.assets, r.tag, kWindows, a) && a.name.find ("Windows") != std::string::npos);
+        check ("update：非法 JSON 返回 false、不崩",
+               !parseLatestRelease ("not a json", r) && !parseLatestRelease ("{}", r));
+        {
+            const std::string url = "https://github.com/780566922/dawei-drumscore/releases/download/v1.2.9/a.pkg";
+            const std::vector<std::string> cands = downloadCandidates (url);
+            check ("update：下载候选先走镜像、原地址放最后",
+                   cands.size () == mirrorPrefixes ().size () + 1 && cands.back () == url
+                       && cands[0].find ("gh-proxy") != std::string::npos);
+        }
+        {
+            Sha256 h;
+            h.update ("abc", 3);
+            check ("update：SHA-256 与标准向量一致（abc）",
+                   h.finalHex () == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         }
     }
 
