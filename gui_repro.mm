@@ -21,6 +21,7 @@
 #include "crashguard.h"
 
 #import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
 #import <objc/message.h>
 
 #include <cmath>
@@ -274,6 +275,58 @@ static void step (const char* what)
 {
     std::printf ("  · %s\n", what);
     std::fflush (stdout);
+}
+
+// 把视图真实画一遍并存成 PNG（人工目检 UI 用；测试本身不依赖输出文件）。
+static int saveViewPNG (NSView* v, const char* path)
+{
+    const NSRect b = [v bounds];
+    const int w = (int) b.size.width, h = (int) b.size.height;
+    if (w < 2 || h < 2) return 0;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB ();
+    CGContextRef cg = CGBitmapContextCreate (nullptr, (size_t) w, (size_t) h, 8,
+                                             (size_t) (w * 4), cs,
+                                             kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease (cs);
+    if (!cg) return 0;
+
+    NSGraphicsContext* ctx = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:YES];
+    [NSGraphicsContext saveGraphicsState];
+    [NSGraphicsContext setCurrentContext:ctx];
+    [v displayRectIgnoringOpacity:b inContext:ctx];
+    [NSGraphicsContext restoreGraphicsState];
+
+    CGImageRef img = CGBitmapContextCreateImage (cg);
+    CGContextRelease (cg);
+    if (!img) return 0;
+
+    // NSView（flipped=YES）画进 CGBitmapContext 后上下颠倒；这里翻正再存 PNG。
+    CGContextRef cg2 = CGBitmapContextCreate (nullptr, (size_t) w, (size_t) h, 8,
+                                              (size_t) (w * 4), CGColorSpaceCreateDeviceRGB (),
+                                              kCGImageAlphaPremultipliedLast);
+    if (cg2)
+    {
+        CGContextTranslateCTM (cg2, 0.0, (CGFloat) h);
+        CGContextScaleCTM (cg2, 1.0, -1.0);
+        CGContextDrawImage (cg2, CGRectMake (0.0, 0.0, (CGFloat) w, (CGFloat) h), img);
+        CGImageRelease (img);
+        img = CGBitmapContextCreateImage (cg2);
+        CGContextRelease (cg2);
+    }
+    if (!img) return 0;
+
+    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithURL ((CFURLRef) url, CFSTR ("public.png"), 1, nullptr);
+    int ok = 0;
+    if (dest)
+    {
+        CGImageDestinationAddImage (dest, img, nullptr);
+        ok = CGImageDestinationFinalize (dest) ? 1 : 0;
+        CFRelease (dest);
+    }
+    CGImageRelease (img);
+    return ok;
 }
 
 // 宿主窗口：真实的 MuseScore 里编辑器是嵌在窗口里的，坐标转换依赖窗口存在。
@@ -1304,6 +1357,269 @@ int main (int argc, char** argv)
         step ("清理拖动状态");
         }
         step ("清理拖动状态");
+    }
+    else if (std::strcmp (mode, "updatenet") == 0)
+    {
+        // 真实联网的手动核对用例（不进 build.sh：依赖外网）：
+        //   1) 启动 2 秒后静默检查 → 不自动弹面板；
+        //   2) 点「更新」→ 面板打开并给出检查结果（当前版本 = 远端最新 → 「已是最新版本」）。
+        NSView* up = findViewByClass (guiView, @"UpdatePopupView");
+        if (!up)
+        {
+            std::printf ("[复现] ✗ 找不到更新弹层视图\n");
+            rc = 60;
+        }
+        else
+        {
+            step ("等待启动静默检查（2 秒 + 网络往返）");
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:12.0]];
+
+            if (![up isHidden])
+            {
+                std::printf ("[复现] ✗ 静默检查后自动弹出了更新面板（应只亮红点）\n");
+                rc = 61;
+            }
+            else
+            {
+                step ("静默检查后没有自动弹出面板");
+            }
+
+            // 点顶部「更新」按钮打开面板
+            SEL selToggle = NSSelectorFromString (@"updateToggle:");
+            if ([guiView respondsToSelector:selToggle])
+                ((void (*) (id, SEL, id)) objc_msgSend) (guiView, selToggle, nil);
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.4]];
+
+            SEL selMid = NSSelectorFromString (@"buttonMidPointForAction:");
+            SEL selRect = NSSelectorFromString (@"buttonRectForAction:");
+            NSPoint p1 = ((NSPoint (*) (id, SEL, int)) objc_msgSend) (up, selMid, 1);
+            NSRect  r1 = ((NSRect (*) (id, SEL, int)) objc_msgSend) (up, selRect, 1);
+            NSPoint p3 = ((NSPoint (*) (id, SEL, int)) objc_msgSend) (up, selMid, 3);
+            for (int i = 0; i < 24 && (p1.x < 0.0 || p3.x < 0.0); ++i)
+            {
+                [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
+                p1 = ((NSPoint (*) (id, SEL, int)) objc_msgSend) (up, selMid, 1);
+                r1 = ((NSRect (*) (id, SEL, int)) objc_msgSend) (up, selRect, 1);
+                p3 = ((NSPoint (*) (id, SEL, int)) objc_msgSend) (up, selMid, 3);
+            }
+            saveViewPNG (up, "/tmp/update_net_panel.png");
+            const BOOL vis = ![up isHidden];
+            // 结果可能是「已是最新」（按钮 1+3）或「发现新版本」（按钮 2+3+4）：
+            // 两种状态都必须有「打开发布页」(action 3)。
+            if (!vis || p3.x < 0.0)
+            {
+                std::printf ("[复现] ✗ 点「更新」后面板未显示或缺少操作按钮（vis=%d p1=%.1f p3=%.1f）\n",
+                             (int) vis, p1.x, p3.x);
+                rc = 62;
+            }
+            else
+            {
+                const NSPoint p2 = ((NSPoint (*) (id, SEL, int)) objc_msgSend) (up, selMid, 2);
+                std::printf ("  · 面板状态：%s（按钮 下载=%.1f 发布页=%.1f 重查=%.1f）\n",
+                             p2.x >= 0.0 ? "发现新版本" : "已是最新", p2.x, p3.x, p1.x);
+                step ("点「更新」→ 面板打开并给出检查结果（带操作按钮）");
+            }
+        }
+    }
+    else if (std::strcmp (mode, "update") == 0)
+    {
+        NSView* up = findViewByClass (guiView, @"UpdatePopupView");
+        if (!up)
+        {
+            std::printf ("[复现] ✗ 找不到更新弹层视图\n");
+            rc = 50;
+        }
+        else
+        {
+            SEL selShow = NSSelectorFromString (@"showTitle:lines:actions:primary:canDismiss:progress:");
+            SEL selMid  = NSSelectorFromString (@"buttonMidPointForAction:");
+            SEL selRect = NSSelectorFromString (@"buttonRectForAction:");
+            SEL selCard = NSSelectorFromString (@"cardRect");
+
+            auto show = [&](NSString* title, NSArray* lines, NSArray* acts,
+                            int primary, BOOL dism, double prog) {
+                ((void (*) (id, SEL, NSString*, NSArray*, NSArray*, int, BOOL, double)) objc_msgSend)
+                    (up, selShow, title, lines, acts, primary, dism, prog);
+            };
+            auto midOf = [&](int a) -> NSPoint {
+                return ((NSPoint (*) (id, SEL, int)) objc_msgSend) (up, selMid, a);
+            };
+            auto rectOf = [&](int a) -> NSRect {
+                return ((NSRect (*) (id, SEL, int)) objc_msgSend) (up, selRect, a);
+            };
+            auto cardOf = [&]() -> NSRect {
+                return ((NSRect (*) (id, SEL)) objc_msgSend) (up, selCard);
+            };
+            const NSRect bounds = [up bounds];
+            const NSInteger wn = g_hostWindow.windowNumber;
+
+            auto clickAt = [&](NSPoint viewPt, int evNo) {
+                NSPoint wp = [up convertPoint:viewPt toView:nil];
+                NSEvent* ev = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                 location:wp modifierFlags:0 timestamp:0.01 * evNo
+                                             windowNumber:wn context:nil eventNumber:evNo
+                                               clickCount:1 pressure:1.0];
+                [up mouseDown:ev];
+            };
+
+            if (![up isHidden])
+            {
+                std::printf ("[复现] ✗ 更新弹层一开始不应是可见的\n");
+                rc = 51;
+            }
+            else
+            {
+                step ("更新弹层默认隐藏（静默检查只亮红点，不自动弹面板）");
+            }
+
+            // ---- 状态 A：发现新版本 ----
+            NSArray* actsAvail = @[ @4, @3, @2 ];
+            show (@"发现新版本 v1.2.10",
+                  @[ @"当前版本  v1.2.9",
+                     @"最新版本  v1.2.10（466 KB）",
+                     @"点击「下载并更新」后自动下载并安装，失败会恢复原版本。",
+                     @"安装完成后重启 MuseScore 生效。" ],
+                  actsAvail, 2, YES, -1.0);
+            saveViewPNG (up, "/tmp/update_available.png");
+            const NSRect card = cardOf ();
+
+            bool btnOk = true;
+            for (int a : { 2, 3, 4 })
+            {
+                const NSRect rr = rectOf (a);
+                const NSPoint m = midOf (a);
+                if (rr.size.width < 10 || rr.size.height < 10) btnOk = false;
+                if (!NSPointInRect (m, bounds)) btnOk = false;
+                if (!NSContainsRect (NSInsetRect (card, -1.0, -1.0), rr)) btnOk = false;
+            }
+            if (midOf (1).x >= 0.0 || midOf (5).x >= 0.0) btnOk = false;
+            for (int a = 2; a <= 4 && btnOk; ++a)
+                for (int b = a + 1; b <= 4; ++b)
+                    if (NSIntersectsRect (rectOf (a), rectOf (b))) { btnOk = false; break; }
+            if (!btnOk || NSWidth (card) < 300 || !NSContainsRect (bounds, card))
+            {
+                std::printf ("[复现] ✗ 「发现新版本」弹层按钮缺失 / 重叠 / 超出卡片"
+                             "（bounds=%.0fx%.0f card=%.0f,%.0f %.0fx%.0f"
+                             " btn2=%.0f,%.0f %.0fx%.0f btn3=%.0f,%.0f %.0fx%.0f btn4=%.0f,%.0f %.0fx%.0f）\n",
+                             bounds.size.width, bounds.size.height,
+                             card.origin.x, card.origin.y, card.size.width, card.size.height,
+                             rectOf(2).origin.x, rectOf(2).origin.y, rectOf(2).size.width, rectOf(2).size.height,
+                             rectOf(3).origin.x, rectOf(3).origin.y, rectOf(3).size.width, rectOf(3).size.height,
+                             rectOf(4).origin.x, rectOf(4).origin.y, rectOf(4).size.width, rectOf(4).size.height);
+                rc = 52;
+            }
+            else
+            {
+                step ("「发现新版本」：下载并更新 / 打开发布页 / 复制链接 三个按钮都在卡片内");
+            }
+
+            clickAt (NSMakePoint (4.0, 4.0), 1);    // 点弹层外 → 关闭
+            if (![up isHidden])
+            {
+                std::printf ("[复现] ✗ 点弹层外没有关闭更新弹层\n");
+                rc = 53;
+            }
+            else
+            {
+                step ("点弹层外 → 关闭更新弹层");
+            }
+
+            // ---- 状态 B：下载中（不可点外面关掉、有进度条和取消按钮）----
+            show (@"正在下载 v1.2.10",
+                  @[ @"已下载 45%（0.20 / 0.44 MB）" ],
+                  @[ @5 ], -1, NO, 0.45);
+            saveViewPNG (up, "/tmp/update_downloading.png");
+            if (midOf (5).x < 0.0 || midOf (2).x >= 0.0)
+            {
+                std::printf ("[复现] ✗ 下载中状态应有「取消下载」按钮\n");
+                rc = 54;
+            }
+            else
+            {
+                clickAt (NSMakePoint (4.0, 4.0), 2);
+                if ([up isHidden])
+                {
+                    std::printf ("[复现] ✗ 下载中点外面不应关闭弹层\n");
+                    rc = 55;
+                }
+                else
+                {
+                    step ("下载中：有进度条与「取消下载」，点外面不关闭");
+                }
+            }
+
+            // ---- 状态 C：复制链接按钮真的把下载地址写进剪贴板 ----
+            [[NSPasteboard generalPasteboard] clearContents];
+            show (@"发现新版本 v1.2.10",
+                  @[ @"当前版本  v1.2.9", @"最新版本  v1.2.10（466 KB）" ],
+                  actsAvail, 2, YES, -1.0);
+            const NSPoint c4 = midOf (4);
+            if (c4.x < 0.0)
+            {
+                std::printf ("[复现] ✗ 缺少「复制链接」按钮\n");
+                rc = 56;
+            }
+            else
+            {
+                clickAt (c4, 3);
+                NSString* clip = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+                if (!clip || ![clip hasPrefix:@"https://github.com/780566922/dawei-drumscore/"])
+                {
+                    std::printf ("[复现] ✗ 点「复制链接」没有把下载地址写入剪贴板（得到: %s）\n",
+                                 clip ? [clip UTF8String] : "(nil)");
+                    rc = 57;
+                }
+                else
+                {
+                    step ("点「复制链接」→ 下载地址写入剪贴板");
+                }
+                clickAt (NSMakePoint (4.0, 4.0), 4);
+            }
+
+            // ---- 其余状态：布局不崩、按钮合法（并各存一张 PNG 供目检）----
+            struct Sample
+            {
+                const char* file; NSString* title; NSArray* lines; NSArray* acts;
+                int primary; BOOL dism; double prog; int expectBtn;
+            };
+            Sample samples[] = {
+                { "/tmp/update_latest.png", @"已是最新版本",
+                  @[ @"当前版本  v1.2.9" ], @[ @3, @1 ], -1, YES, -1.0, 1 },
+                { "/tmp/update_failed.png", @"下载失败",
+                  @[ @"下载失败（已尝试全部下载线路）", @"可重试下载，或打开发布页手动下载。" ],
+                  @[ @4, @3, @2 ], 2, YES, -1.0, 2 },
+                { "/tmp/update_installing.png", @"正在安装更新",
+                  @[ @"请在系统弹窗中输入管理员密码，以完成安装。", @"安装完成后重启 MuseScore 生效。" ],
+                  @[ ], -1, NO, -1.0, -1 },
+                { "/tmp/update_installed.png", @"更新完成",
+                  @[ @"已更新到 v1.2.10", @"重启 MuseScore 后生效。" ], @[ ], -1, YES, -1.0, -1 },
+                { "/tmp/update_idle.png", @"检查更新",
+                  @[ @"当前版本  v1.2.9", @"点「检查更新」查看是否有新版本。" ],
+                  @[ @3, @1 ], 1, YES, -1.0, 1 },
+            };
+            bool samplesOk = true;
+            for (const Sample& sm : samples)
+            {
+                show (sm.title, sm.lines, sm.acts, sm.primary, sm.dism, sm.prog);
+                saveViewPNG (up, sm.file);
+                const NSRect c = ((NSRect (*) (id, SEL)) objc_msgSend) (up, selCard);
+                if (!NSContainsRect (bounds, c)) samplesOk = false;
+                if (sm.expectBtn >= 0 && midOf (sm.expectBtn).x < 0.0) samplesOk = false;
+                if (sm.expectBtn >= 0 && !NSPointInRect (midOf (sm.expectBtn), bounds)) samplesOk = false;
+                clickAt (NSMakePoint (4.0, 4.0), 10);
+                if (sm.dism && ![up isHidden]) samplesOk = false;
+                if (!sm.dism && [up isHidden]) samplesOk = false;
+            }
+            if (!samplesOk)
+            {
+                std::printf ("[复现] ✗ 其它更新状态的布局/按钮/关闭行为有异常\n");
+                rc = 58;
+            }
+            else
+            {
+                step ("其余更新状态（最新 / 失败 / 安装中 / 已完成）布局与按钮正常");
+            }
+        }
     }
     else
     {

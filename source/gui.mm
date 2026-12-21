@@ -1869,15 +1869,27 @@ static const CGFloat kTsPopupHintH = 18.0;   ///< 底部提示行高
 // 检测更新浮层（点顶部「更新」按钮弹出）
 //
 // 与拍号弹层同一套覆盖层模式：铺满面板的半透明遮罩 + 居中卡片。
-// actions：0 关闭，1 检测更新，2 下载更新，3 打开发布页。
+// actions：0 关闭，1 检查更新，2 下载并更新，3 打开发布页，4 复制链接，5 取消下载。
 //------------------------------------------------------------------------------
-struct UpBtn { NSRect rect = NSZeroRect; int action = 0; };
+struct UpBtn
+{
+    NSRect rect = NSZeroRect;
+    int    action = 0;
+    int    style  = 0;     ///< 0 = 次要（灰底），1 = 主要（橙色），2 = 文字链（无底）
+};
+
 struct UpPopupState
 {
     std::string title;
     std::vector<std::string> lines;
+    std::vector<int> actionIds;
+    int  primaryAction = -1;
+    bool canDismiss = true;
     NSRect box = NSZeroRect;
+    NSRect closeRect = NSZeroRect;
+    NSRect progressRect = NSZeroRect;
     std::vector<UpBtn> btns;
+    std::vector<NSRect> lineRects;
     double progress = -1.0;   ///< <0 = 不显示进度条
 };
 
@@ -1885,16 +1897,48 @@ struct UpPopupState
 - (void)updatePopupAction:(int)action;
 @end
 
-static NSString* upBtnLabel (int action)
+static NSString* upActionLabel (int action)
 {
     switch (action)
     {
-        case 1: return @"检测更新";
-        case 2: return @"下载更新";
+        case 1: return @"检查更新";
+        case 2: return @"下载并更新";
         case 3: return @"打开发布页";
+        case 4: return @"复制链接";
+        case 5: return @"取消下载";
         default: return @"关闭";
     }
 }
+
+static NSDictionary* upTitleAttrs ()
+{
+    return @{ NSFontAttributeName : [NSFont boldSystemFontOfSize:13],
+              NSForegroundColorAttributeName :
+                  [NSColor colorWithCalibratedRed:0.98 green:0.72 blue:0.30 alpha:1.0] };
+}
+static NSDictionary* upStrongAttrs ()
+{
+    return @{ NSFontAttributeName : [NSFont systemFontOfSize:12],
+              NSForegroundColorAttributeName :
+                  [NSColor colorWithCalibratedWhite:0.92 alpha:1.0] };
+}
+static NSDictionary* upDimAttrs ()
+{
+    return @{ NSFontAttributeName : [NSFont systemFontOfSize:11],
+              NSForegroundColorAttributeName :
+                  [NSColor colorWithCalibratedWhite:0.60 alpha:1.0] };
+}
+static NSDictionary* upBtnTextAttrs (int style)
+{
+    NSColor* c = (style == 1) ? [NSColor colorWithCalibratedWhite:0.10 alpha:1.0]
+               : (style == 2) ? [NSColor colorWithCalibratedWhite:0.62 alpha:1.0]
+                              : [NSColor colorWithCalibratedWhite:0.90 alpha:1.0];
+    return @{ NSFontAttributeName : [NSFont systemFontOfSize:11.5],
+              NSForegroundColorAttributeName : c };
+}
+
+static const CGFloat kUpCardContentW = 336.0;
+static const CGFloat kUpPadX = 18.0;
 
 @interface UpdatePopupView : NSView
 {
@@ -1903,11 +1947,15 @@ static NSString* upBtnLabel (int action)
 }
 - (instancetype)initWithDelegate:(id<UpdatePopupDelegate>)d;
 - (void)showTitle:(NSString*)title lines:(NSArray<NSString*>*)lines
-          actions:(NSArray<NSNumber*>*)actions progress:(double)prog;
+          actions:(NSArray<NSNumber*>*)actions primary:(int)primaryAction
+       canDismiss:(BOOL)canDismiss progress:(double)prog;
 - (void)hidePopup;
 - (BOOL)isVisible;
 - (void)updateProgress:(double)p;
 - (NSPoint)buttonMidPointForAction:(int)action;
+// 只读自测访问器（复现程序用：断言按钮存在、不重叠、都在卡片内）
+- (NSRect)buttonRectForAction:(int)action;
+- (NSRect)cardRect;
 @end
 
 @implementation UpdatePopupView
@@ -1933,63 +1981,139 @@ static NSString* upBtnLabel (int action)
 
 - (BOOL)isVisible { return !self.hidden; }
 
+// 布局：正文按可用宽度自动折行；按钮宽度按文字量出来；主按钮橙色、次按钮灰底、
+// 「复制链接」做无底文字链放左边。布局与绘制都用这一份算出的矩形，绝不各算各的
+//（之前 showTitle 先填按钮、layoutContent 一进来就把它清空 → 按钮永远不出现）。
 - (void)layoutContent
 {
     _ps->btns.clear ();
-    const CGFloat padX = 16.0, lineH = 19.0, titleH = 30.0, btnH = 26.0, gap = 6.0;
-    NSDictionary* lineAttrs = @{ NSFontAttributeName : [NSFont systemFontOfSize:11] };
-    NSDictionary* titleAttrs = @{ NSFontAttributeName : [NSFont boldSystemFontOfSize:12] };
+    _ps->lineRects.clear ();
+    _ps->progressRect = NSZeroRect;
 
-    CGFloat contentW = 300.0;
-    contentW = std::max (contentW, (CGFloat) [[NSString stringWithUTF8String:_ps->title.c_str ()]
-                        sizeWithAttributes:titleAttrs].width + 4.0);
-    for (const std::string& l : _ps->lines)
-        contentW = std::max (contentW, (CGFloat) [[NSString stringWithUTF8String:l.c_str ()]
-                            sizeWithAttributes:lineAttrs].width + 4.0);
+    NSStringDrawingOptions wopts = NSStringDrawingUsesLineFragmentOrigin;
 
-    const int nBtn = (int) _ps->btns.size ();
-    const CGFloat progH = (_ps->progress >= 0.0) ? 12.0 : 0.0;
-    const CGFloat btnsTotalW = nBtn * 96.0 + (nBtn > 1 ? (nBtn - 1) * gap : 0.0);
-    contentW = std::max (contentW, btnsTotalW);
+    // ---- 正文行高（折行后）----
+    const CGFloat textW = kUpCardContentW;
+    std::vector<CGFloat> lineHs;
+    CGFloat textH = 0.0;
+    for (std::size_t i = 0; i < _ps->lines.size (); ++i)
+    {
+        NSString* s = [NSString stringWithUTF8String:_ps->lines[i].c_str ()];
+        NSDictionary* a = (i < 2) ? upStrongAttrs () : upDimAttrs ();
+        NSRect rr = [s boundingRectWithSize:NSMakeSize (textW, 600.0) options:wopts attributes:a];
+        const CGFloat h = std::ceil (rr.size.height);
+        lineHs.push_back (h);
+        textH += h + ((i < 2) ? 6.0 : 3.0);
+    }
+    if (!_ps->lines.empty ()) textH -= (_ps->lines.size () <= 2) ? 6.0 : 3.0;
 
-    const CGFloat boxW = contentW + padX * 2.0;
-    const CGFloat boxH = titleH + _ps->lines.size () * lineH + progH
-                       + (nBtn > 0 ? 26.0 + btnH : 0.0) + 14.0;
+    // ---- 按钮 ----
+    struct BtnSpec { int action; CGFloat w; int style; };
+    std::vector<BtnSpec> specs;
+    for (int a : _ps->actionIds)
+    {
+        NSString* t = upActionLabel (a);
+        const int style = (a == _ps->primaryAction) ? 1 : ((a == 4) ? 2 : 0);
+        const CGFloat tw = std::ceil ([t sizeWithAttributes:upBtnTextAttrs (style)].width);
+        BtnSpec s;
+        s.action = a;
+        s.style  = style;
+        s.w      = (style == 2) ? (tw + 8.0) : std::max<CGFloat> (64.0, tw + 28.0);
+        specs.push_back (s);
+    }
+    const CGFloat btnH = 26.0, btnGap = 8.0;
+    CGFloat leftW = 0.0, rightW = 0.0;
+    int rightCount = 0;
+    for (const BtnSpec& s : specs)
+    {
+        if (s.style == 2) leftW = std::max (leftW, s.w);
+        else { rightW += s.w; ++rightCount; }
+    }
+    if (rightCount > 1) rightW += btnGap * (rightCount - 1);
+    const CGFloat availW = kUpCardContentW - (leftW > 0.0 ? leftW + 12.0 : 0.0);
+    if (rightW > availW && rightCount > 0)
+    {
+        for (BtnSpec& s : specs)
+            if (s.style != 2) s.w = std::max<CGFloat> (56.0, s.w * 0.88);
+        rightW = 0.0;
+        for (const BtnSpec& s : specs)
+            if (s.style != 2) rightW += s.w;
+        if (rightCount > 1) rightW += btnGap * (rightCount - 1);
+    }
+
+    const bool hasBtns = !specs.empty ();
+    const bool hasProg = (_ps->progress >= 0.0);
+    const CGFloat padTop = 14.0, titleH = 18.0, titleGap = 8.0, padBottom = 14.0;
+    const CGFloat boxW = kUpCardContentW + kUpPadX * 2.0;
+    const CGFloat boxH = padTop + titleH + titleGap + textH
+                       + (hasProg ? 14.0 : 0.0)
+                       + (hasBtns ? 14.0 + btnH : 0.0) + padBottom;
 
     const NSRect r = [self bounds];
-    _ps->box = NSMakeRect (NSMidX (r) - boxW / 2.0, NSMidY (r) - boxH / 2.0, boxW, boxH);
+    _ps->box = NSMakeRect (std::floor (NSMidX (r) - boxW / 2.0),
+                           std::max<CGFloat> (8.0, std::floor (NSMidY (r) - boxH / 2.0)),
+                           boxW, boxH);
 
-    if (nBtn > 0)
+    // ---- 正文矩形 ----
+    CGFloat y = _ps->box.origin.y + padTop + titleH + titleGap;
+    for (std::size_t i = 0; i < _ps->lines.size (); ++i)
     {
-        const CGFloat y = _ps->box.origin.y + boxH - 14.0 - btnH;
-        const CGFloat totalW = nBtn * 96.0 + (nBtn - 1) * gap;
-        CGFloat x = NSMidX (_ps->box) - totalW / 2.0;
-        // 按钮顺序按传入顺序；补上 rect
-        for (int i = 0; i < nBtn; ++i)
+        _ps->lineRects.push_back (NSMakeRect (_ps->box.origin.x + kUpPadX, y, textW, lineHs[i]));
+        y += lineHs[i] + ((i < 2) ? 6.0 : 3.0);
+    }
+    if (!_ps->lines.empty ()) y -= (_ps->lines.size () <= 2) ? 6.0 : 3.0;
+
+    // ---- 进度条 ----
+    if (hasProg)
+    {
+        y += 4.0;
+        _ps->progressRect = NSMakeRect (_ps->box.origin.x + kUpPadX, y, textW, 6.0);
+        y += 10.0;
+    }
+
+    // ---- 按钮矩形 ----
+    if (hasBtns)
+    {
+        y += 14.0;
+        CGFloat xLeft  = _ps->box.origin.x + kUpPadX;
+        CGFloat xRight = _ps->box.origin.x + kUpPadX + textW - rightW;
+        for (const BtnSpec& s : specs)
         {
             UpBtn b;
-            b.rect = NSMakeRect (x, y, 96.0, btnH);
-            x += 96.0 + gap;
+            b.action = s.action;
+            b.style  = s.style;
+            if (s.style == 2)
+            {
+                b.rect = NSMakeRect (xLeft, y, s.w, btnH);
+                xLeft += s.w + btnGap;
+            }
+            else
+            {
+                b.rect = NSMakeRect (xRight, y, s.w, btnH);
+                xRight += s.w + btnGap;
+            }
             _ps->btns.push_back (b);
         }
     }
+
+    _ps->closeRect = NSMakeRect (_ps->box.origin.x + boxW - 12.0 - 22.0,
+                                 _ps->box.origin.y + 10.0, 22.0, 22.0);
 }
 
 - (void)showTitle:(NSString*)title lines:(NSArray<NSString*>*)lines
-          actions:(NSArray<NSNumber*>*)actions progress:(double)prog
+          actions:(NSArray<NSNumber*>*)actions primary:(int)primaryAction
+       canDismiss:(BOOL)canDismiss progress:(double)prog
 {
     _ps->title = title ? [title UTF8String] : "";
     _ps->lines.clear ();
     for (NSString* l in lines)
         if (l) _ps->lines.push_back ([l UTF8String]);
-    _ps->btns.clear ();
+    _ps->actionIds.clear ();
     for (NSNumber* a in actions)
-    {
-        UpBtn b;
-        b.action = [a intValue];
-        _ps->btns.push_back (b);
-    }
-    _ps->progress = prog;
+        _ps->actionIds.push_back ([a intValue]);
+    _ps->primaryAction = primaryAction;
+    _ps->canDismiss    = canDismiss ? true : false;
+    _ps->progress      = prog;
     [self layoutContent];
     self.hidden = NO;
     [self setNeedsDisplay:YES];
@@ -2014,6 +2138,16 @@ static NSString* upBtnLabel (int action)
     return NSMakePoint (-1.0, -1.0);
 }
 
+- (NSRect)buttonRectForAction:(int)action
+{
+    for (const UpBtn& b : _ps->btns)
+        if (b.action == action)
+            return b.rect;
+    return NSZeroRect;
+}
+
+- (NSRect)cardRect { return _ps->box; }
+
 - (void)mouseDown:(NSEvent*)e
 {
     const NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
@@ -2023,16 +2157,15 @@ static NSString* upBtnLabel (int action)
         [_delegate updatePopupAction:b.action];
         return;
     }
-    // 点面板外 = 关闭（下载 / 安装中不响应外部点击）
-    if (_ps->progress >= 0.0 && _ps->progress < 1.0 && _ps->btns.size () > 0)
+    if (!_ps->canDismiss) return;      // 下载 / 安装中：只能按卡片上的按钮
+
+    if (NSPointInRect (p, NSInsetRect (_ps->closeRect, -4.0, -4.0)))
     {
-        const int first = _ps->btns.front ().action;
-        if (first == 1 || first == 2)
-        {
-            // 下载中：只允许显式按钮，不许点外面关掉
-            return;
-        }
+        self.hidden = YES;
+        [_delegate updatePopupAction:0];
+        return;
     }
+    // 点卡片外 = 关闭
     self.hidden = YES;
     [_delegate updatePopupAction:0];
 }
@@ -2040,6 +2173,7 @@ static NSString* upBtnLabel (int action)
 - (void)rightMouseDown:(NSEvent*)e
 {
     (void) e;
+    if (!_ps->canDismiss) return;
     self.hidden = YES;
     [_delegate updatePopupAction:0];
 }
@@ -2051,73 +2185,97 @@ static NSString* upBtnLabel (int action)
     (void) dirty;
     const NSRect r = [self bounds];
 
+    // 遮罩
     [[NSColor colorWithCalibratedWhite:0.0 alpha:0.55] setFill];
     NSRectFill (r);
 
-    [[NSColor colorWithCalibratedWhite:0.16 alpha:1.0] setFill];
-    [[NSColor colorWithCalibratedWhite:0.42 alpha:1.0] setStroke];
-    NSBezierPath* boxPath = [NSBezierPath bezierPathWithRoundedRect:_ps->box xRadius:6.0 yRadius:6.0];
+    // ---- 卡片：圆角 + 投影 + 细边 ----
+    NSBezierPath* boxPath = [NSBezierPath bezierPathWithRoundedRect:_ps->box xRadius:10.0 yRadius:10.0];
+    NSGraphicsContext* ctx = [NSGraphicsContext currentContext];
+    [ctx saveGraphicsState];
+    NSShadow* sh = [[NSShadow alloc] init];
+    sh.shadowBlurRadius = 18.0;
+    sh.shadowOffset = NSMakeSize (0.0, -4.0);
+    sh.shadowColor = [NSColor colorWithCalibratedWhite:0.0 alpha:0.45];
+    [sh set];
+    [[NSColor colorWithCalibratedWhite:0.155 alpha:1.0] setFill];
     [boxPath fill];
+    [ctx restoreGraphicsState];
+
+    [[NSColor colorWithCalibratedWhite:0.32 alpha:1.0] setStroke];
     [boxPath setLineWidth:1.0];
     [boxPath stroke];
 
-    NSDictionary* titleAttrs = @{ NSFontAttributeName : [NSFont boldSystemFontOfSize:12],
-                                  NSForegroundColorAttributeName :
-                                      [NSColor colorWithCalibratedRed:0.98 green:0.72 blue:0.30 alpha:1.0] };
-    NSDictionary* lineAttrs  = @{ NSFontAttributeName : [NSFont systemFontOfSize:11],
-                                  NSForegroundColorAttributeName :
-                                      [NSColor colorWithCalibratedWhite:0.86 alpha:1.0] };
-
+    // ---- 标题 ----
     NSString* title = [NSString stringWithUTF8String:_ps->title.c_str ()];
-    [title drawAtPoint:NSMakePoint (_ps->box.origin.x + 16.0, _ps->box.origin.y + 9.0)
-        withAttributes:titleAttrs];
+    [title drawAtPoint:NSMakePoint (_ps->box.origin.x + kUpPadX, _ps->box.origin.y + 14.0)
+        withAttributes:upTitleAttrs ()];
 
-    CGFloat y = _ps->box.origin.y + 34.0;
-    for (const std::string& l : _ps->lines)
+    // ---- 右上角 × ----
+    if (_ps->canDismiss)
     {
-        NSString* s = [NSString stringWithUTF8String:l.c_str ()];
-        [s drawAtPoint:NSMakePoint (_ps->box.origin.x + 16.0, y) withAttributes:lineAttrs];
-        y += 19.0;
+        NSDictionary* xa = @{ NSFontAttributeName : [NSFont systemFontOfSize:13],
+                              NSForegroundColorAttributeName :
+                                  [NSColor colorWithCalibratedWhite:0.52 alpha:1.0] };
+        NSString* xs = @"×";
+        NSSize xsz = [xs sizeWithAttributes:xa];
+        [xs drawAtPoint:NSMakePoint (NSMidX (_ps->closeRect) - xsz.width / 2.0,
+                                     NSMidY (_ps->closeRect) - xsz.height / 2.0 + 1.0)
+            withAttributes:xa];
     }
 
-    if (_ps->progress >= 0.0)
+    // ---- 正文 ----
+    NSStringDrawingOptions wopts = NSStringDrawingUsesLineFragmentOrigin;
+    for (std::size_t i = 0; i < _ps->lines.size () && i < _ps->lineRects.size (); ++i)
     {
-        const CGFloat padX = 16.0;
-        const CGFloat w = NSWidth (_ps->box) - padX * 2.0;
-        NSRect bar = NSMakeRect (_ps->box.origin.x + padX, y + 2.0, w, 8.0);
-        [[NSColor colorWithCalibratedWhite:0.28 alpha:1.0] setFill];
-        [NSBezierPath fillRect:bar];
-        const CGFloat fw = w * std::max (0.0, std::min (1.0, _ps->progress));
-        if (fw > 0.0)
+        NSString* s = [NSString stringWithUTF8String:_ps->lines[i].c_str ()];
+        NSDictionary* a = (i < 2) ? upStrongAttrs () : upDimAttrs ();
+        [s drawWithRect:_ps->lineRects[i] options:wopts attributes:a];
+    }
+
+    // ---- 进度条 ----
+    if (_ps->progress >= 0.0 && _ps->progressRect.size.width > 0.0)
+    {
+        [[NSColor colorWithCalibratedWhite:0.25 alpha:1.0] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:_ps->progressRect xRadius:3.0 yRadius:3.0] fill];
+        const CGFloat fw = _ps->progressRect.size.width * std::max (0.0, std::min (1.0, _ps->progress));
+        if (fw > 0.5)
         {
+            NSRect fr = NSMakeRect (_ps->progressRect.origin.x, _ps->progressRect.origin.y,
+                                    std::max<CGFloat> (fw, 6.0), _ps->progressRect.size.height);
             [[NSColor colorWithCalibratedRed:0.98 green:0.68 blue:0.20 alpha:1.0] setFill];
-            [NSBezierPath fillRect:NSMakeRect (bar.origin.x, bar.origin.y, fw, bar.size.height)];
+            [[NSBezierPath bezierPathWithRoundedRect:fr xRadius:3.0 yRadius:3.0] fill];
         }
-        y += 12.0;
     }
 
-    NSDictionary* btnAttrs = @{ NSFontAttributeName : [NSFont systemFontOfSize:11],
-                                NSForegroundColorAttributeName :
-                                    [NSColor colorWithCalibratedWhite:0.92 alpha:1.0] };
+    // ---- 按钮 ----
     for (const UpBtn& b : _ps->btns)
     {
-        [[NSColor colorWithCalibratedWhite:0.30 alpha:1.0] setFill];
-        [[NSColor colorWithCalibratedWhite:0.46 alpha:1.0] setStroke];
-        NSBezierPath* p = [NSBezierPath bezierPathWithRoundedRect:b.rect xRadius:4.0 yRadius:4.0];
-        [p fill];
-        [p setLineWidth:1.0];
-        [p stroke];
+        if (b.style == 0)
+        {
+            [[NSColor colorWithCalibratedWhite:0.26 alpha:1.0] setFill];
+            [[NSColor colorWithCalibratedWhite:0.42 alpha:1.0] setStroke];
+            NSBezierPath* p = [NSBezierPath bezierPathWithRoundedRect:b.rect xRadius:5.0 yRadius:5.0];
+            [p fill];
+            [p setLineWidth:1.0];
+            [p stroke];
+        }
+        else if (b.style == 1)
+        {
+            [[NSColor colorWithCalibratedRed:0.98 green:0.68 blue:0.20 alpha:1.0] setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:b.rect xRadius:5.0 yRadius:5.0] fill];
+        }
 
-        NSString* t = upBtnLabel (b.action);
-        NSSize sz = [t sizeWithAttributes:btnAttrs];
+        NSString* t = upActionLabel (b.action);
+        NSDictionary* ta = upBtnTextAttrs (b.style);
+        NSSize sz = [t sizeWithAttributes:ta];
         [t drawAtPoint:NSMakePoint (NSMidX (b.rect) - sz.width / 2.0,
                                     NSMidY (b.rect) - sz.height / 2.0)
-        withAttributes:btnAttrs];
+            withAttributes:ta];
     }
 }
 
 @end
-
 //------------------------------------------------------------------------------
 // 检测更新管理器：检查 GitHub 最新版 → 下载（镜像优先）→ 校验 → 安装 → 失败回滚
 // 状态常量与 UpdatePopupView 的按钮动作编号共用一套含义（0/1/2/3）。
@@ -2286,10 +2444,13 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
 - (void)checkSilently;
 - (void)checkNow;
 - (void)startDownload;
+- (void)cancelDownload;
 - (void)resetToIdle;
 - (int)state;
 - (BOOL)hasNewVersion;
 - (double)progress;
+- (int)primaryAction;
+- (std::string)downloadUrl;
 - (std::string)statusTitle;
 - (std::vector<std::string>)statusLines;
 - (std::vector<int>)actions;
@@ -2310,6 +2471,7 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
     ap::update::Release _release;
     bool _hasRelease;
     bool _apiDone;
+    bool _cancelRequested;
     std::string _assetUrl;
     std::string _assetName;
     std::string _assetSha;
@@ -2332,6 +2494,7 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
         _state = kUpIdle;
         _hasRelease = false;
         _apiDone = false;
+        _cancelRequested = false;
         _progress = 0.0;
         _candidates = [NSMutableArray array];
         _candidateIndex = 0;
@@ -2349,7 +2512,7 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
 
 - (int)state { return _state; }
 - (BOOL)hasNewVersion { return _state == kUpAvailable || _state == kUpDownloading
-                            || _state == kUpInstalling || _state == kUpInstalled
+                            || _state == kUpInstalling
                             || _state == kUpDownloadFailed || _state == kUpInstallFailed; }
 - (double)progress { return _progress; }
 
@@ -2486,6 +2649,8 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
 - (void)startDownload
 {
     if (_state != kUpAvailable && _state != kUpDownloadFailed) return;
+    _cancelRequested = false;
+    _detail.clear ();
     _candidates = [NSMutableArray array];
     for (const std::string& u : ap::update::downloadCandidates (_assetUrl))
         [_candidates addObject:[NSString stringWithUTF8String:u.c_str ()]];
@@ -2498,10 +2663,11 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
 
 - (void)startNextCandidate
 {
+    if (_cancelRequested) return;
     if (_candidateIndex >= [_candidates count])
     {
         _state = kUpDownloadFailed;
-        _detail = "下载失败（已尝试全部下载线路）";
+        _detail = "所有下载线路都不可用";
         [self notify];
         return;
     }
@@ -2603,10 +2769,44 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
                     didCompleteWithError:(NSError*)error
 {
     (void) session; (void) task;
+    if (_cancelRequested) return;
     if (!error) return;   // 成功路径已在 didFinishDownloadingToURL 处理
     dispatch_async (dispatch_get_main_queue (), ^{
         [self startNextCandidate];
     });
+}
+
+// 取消下载：回到「发现新版本」状态，可重新点下载。
+- (void)cancelDownload
+{
+    if (_state != kUpDownloading) return;
+    _cancelRequested = true;
+    [_task cancel];
+    [_session invalidateAndCancel];
+    _session = nil;
+    _task = nil;
+    _progress = 0.0;
+    _state = kUpAvailable;
+    [self notify];
+}
+
+// 手动下载链接（「复制链接」用）：有资产地址用资产地址，否则退发布会页面。
+- (std::string)downloadUrl
+{
+    if (!_assetUrl.empty ()) return _assetUrl;
+    if (_hasRelease && !_release.htmlUrl.empty ()) return _release.htmlUrl;
+    return std::string (ap::update::kReleasesPageUrl);
+}
+
+- (std::string)assetSizeText
+{
+    if (_assetSize <= 0) return std::string ();
+    char b[64];
+    if (_assetSize >= 1048576)
+        std::snprintf (b, sizeof b, "（%.1f MB）", static_cast<double> (_assetSize) / 1048576.0);
+    else
+        std::snprintf (b, sizeof b, "（%lld KB）", (_assetSize + 1023) / 1024);
+    return std::string (b);
 }
 
 - (std::string)statusTitle
@@ -2627,69 +2827,93 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
 
 - (std::vector<std::string>)statusLines
 {
+    // 前两行是「亮字」主信息，其余是暗字说明（样式由弹层按序号决定）。
     std::vector<std::string> v;
-    const std::string cur = std::string ("当前版本 v") + ap::kPluginVersion;
+    const std::string cur = std::string ("当前版本  v") + ap::kPluginVersion;
     char buf[256];
     switch (_state)
     {
         case kUpChecking:
-            v.push_back ("正在连接 GitHub 查看最新版本…");
+            v.push_back ("正在查询最新版本…");
             break;
         case kUpLatest:
             v.push_back (cur);
-            v.push_back ("已是最新版本");
             break;
         case kUpAvailable:
             v.push_back (cur);
-            std::snprintf (buf, sizeof buf, "新版本 v%s（%.1f MB）", _release.version.c_str (),
-                           _assetSize > 0 ? _assetSize / 1048576.0 : 0.0);
-            v.push_back (buf);
-            v.push_back ("下载完成后自动更新；失败会自动恢复原版本");
+            v.push_back ("最新版本  v" + _release.version + [self assetSizeText]);
+            v.push_back ("点击「下载并更新」后自动下载并安装，失败会恢复原版本。");
+            v.push_back ("安装完成后重启 MuseScore 生效。");
             break;
         case kUpDownloading:
-            std::snprintf (buf, sizeof buf, "已下载 %d%%", (int) (_progress * 100.0 + 0.5));
+            if (_assetSize > 0)
+                std::snprintf (buf, sizeof buf, "已下载 %d%%（%.2f / %.2f MB）",
+                               (int) (_progress * 100.0 + 0.5),
+                               _progress * _assetSize / 1048576.0,
+                               _assetSize / 1048576.0);
+            else
+                std::snprintf (buf, sizeof buf, "已下载 %d%%", (int) (_progress * 100.0 + 0.5));
             v.push_back (buf);
             break;
         case kUpDownloadFailed:
             v.push_back (_detail.empty () ? "下载失败" : _detail);
-            v.push_back ("可以重试，或打开发布页手动下载");
+            v.push_back ("可重试下载，或打开发布页手动下载。");
             break;
         case kUpInstalling:
-            v.push_back ("即将弹出管理员密码窗口以完成安装…");
-            v.push_back ("安装后重启 MuseScore 即可看到新版本");
+            v.push_back ("请在系统弹窗中输入管理员密码，以完成安装。");
+            v.push_back ("安装完成后重启 MuseScore 生效。");
             break;
         case kUpInstallFailed:
             v.push_back (_detail.empty () ? "更新失败" : _detail);
-            v.push_back ("当前版本仍可正常使用；也可打开发布页手动下载");
+            v.push_back ("当前版本仍可正常使用；也可打开发布页手动下载。");
             break;
         case kUpInstalled:
             v.push_back ("已更新到 v" + _release.version);
-            v.push_back ("重启 MuseScore 后生效");
+            v.push_back ("重启 MuseScore 后生效。");
             break;
         default:
-            if (!_detail.empty ()) v.push_back (_detail);
-            v.push_back (cur);
-            v.push_back ("点「检测更新」查看是否有新版本");
+            if (!_detail.empty ())
+            {
+                v.push_back (_detail);
+                v.push_back ("可检查网络后重试，或打开发布页手动下载。");
+            }
+            else
+            {
+                v.push_back (cur);
+                v.push_back ("点「检查更新」查看是否有新版本。");
+            }
             break;
     }
     return v;
 }
 
-// 当前状态对应的按钮（0 关闭，1 检测更新，2 下载更新，3 打开发布页）
+// 当前状态对应的按钮（0 关闭，1 检查更新，2 下载并更新，3 打开发布页，4 复制链接，5 取消下载）
 - (std::vector<int>)actions
 {
     switch (_state)
     {
-        case kUpIdle:           return { 1, 3 };
-        case kUpChecking:       return { 3 };
-        case kUpLatest:         return { 1, 3 };
-        case kUpAvailable:      return { 2, 3 };
-        case kUpDownloading:    return { };
-        case kUpDownloadFailed: return { 2, 3 };
+        case kUpLatest:         return { 3, 1 };
+        case kUpAvailable:      return { 4, 3, 2 };
+        case kUpDownloading:    return { 5 };
+        case kUpDownloadFailed: return { 4, 3, 2 };
         case kUpInstalling:     return { };
-        case kUpInstallFailed:  return { 3 };
-        case kUpInstalled:      return { 0, 3 };
-        default:                return { 1, 3 };
+        case kUpInstallFailed:  return { 3, 1 };
+        case kUpInstalled:      return { };
+        case kUpChecking:       return { };
+        default:                return { 3, 1 };
+    }
+}
+
+// 主按钮（橙色高亮）：-1 = 没有主按钮
+- (int)primaryAction
+{
+    switch (_state)
+    {
+        case kUpAvailable:
+        case kUpDownloadFailed: return 2;
+        case kUpLatest:
+        case kUpInstallFailed:  return -1;
+        default:                return 1;
     }
 }
 @end
@@ -2701,6 +2925,7 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
 {
     PanelState* _st;
     UpdateManager* _upManager;
+    NSString* _upNotice;        ///< 更新弹层里的一句临时提示（如「已复制下载链接」）
 }
 - (instancetype)initWithBackend:(ap::PlugView::Backend*)b;
 - (void)stopTimer;
@@ -3337,9 +3562,12 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
     }
     _st->helpOverlay.hidden = YES;
     _st->tsPopup.hidden = YES;
+    _upNotice = nil;
     [self showUpdatePopup];
     [self refreshUpdateUI];
-    [_upManager checkNow];
+    // 开机后已经静默查过就沿用结果；从没查成功过才在打开面板时查一次。
+    if ([_upManager state] == kUpIdle)
+        [_upManager checkNow];
 }
 
 - (void)refreshUpdateUI
@@ -3370,18 +3598,24 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
     NSMutableArray* arr = [NSMutableArray array];
     for (const std::string& l : lines)
         [arr addObject:[NSString stringWithUTF8String:l.c_str ()]];
+    if (_upNotice) [arr addObject:_upNotice];
     std::vector<int> acts = [_upManager actions];
     NSMutableArray* actArr = [NSMutableArray array];
     for (int a : acts)
         [actArr addObject:@(a)];
-    double prog = ([_upManager state] == kUpDownloading) ? [_upManager progress] : -1.0;
+    const int st = [_upManager state];
+    const BOOL dismissable = (st != kUpDownloading && st != kUpInstalling);
+    double prog = (st == kUpDownloading) ? [_upManager progress] : -1.0;
 
-    [_st->upPopup showTitle:title lines:arr actions:actArr progress:prog];
+    [_st->upPopup showTitle:title lines:arr actions:actArr
+                    primary:[_upManager primaryAction]
+                 canDismiss:dismissable progress:prog];
     [self addSubview:_st->upPopup positioned:NSWindowAbove relativeTo:nil];
 }
 
 - (void)updateManagerChanged
 {
+    _upNotice = nil;
     [self refreshUpdateUI];
 }
 
@@ -3403,6 +3637,28 @@ static bool installUpdateOnMac (const std::string& pkgPath, const std::string& e
             if (u) [[NSWorkspace sharedWorkspace] openURL:u];
             break;
         }
+        case 4:
+        {
+            const std::string u = [_upManager downloadUrl];
+            NSPasteboard* pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            [pb setString:[NSString stringWithUTF8String:u.c_str ()] forType:NSPasteboardTypeString];
+            _upNotice = @"已复制下载链接到剪贴板";
+            [self showUpdatePopup];
+            __weak GUIView* weakSelf = self;
+            dispatch_after (dispatch_time (DISPATCH_TIME_NOW, (int64_t) (1.8 * NSEC_PER_SEC)),
+                            dispatch_get_main_queue (), ^{
+                GUIView* ss = weakSelf;
+                if (!ss) return;
+                ss->_upNotice = nil;
+                if ([ss->_st->upPopup isVisible]) [ss showUpdatePopup];
+            });
+            break;
+        }
+        case 5:
+            [_upManager cancelDownload];
+            [self showUpdatePopup];
+            break;
         default:
             [_st->upPopup hidePopup];
             break;

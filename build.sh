@@ -143,8 +143,8 @@ cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key>                        <string>大伟鼓谱MuseScore音频播放器</string>
     <key>CFBundlePackageType</key>                 <string>BNDL</string>
     <key>CFBundleSignature</key>                   <string>????</string>
-    <key>CFBundleShortVersionString</key>          <string>1.2.9</string>
-    <key>CFBundleVersion</key>                     <string>1.2.9</string>
+    <key>CFBundleShortVersionString</key>          <string>1.2.8</string>
+    <key>CFBundleVersion</key>                     <string>1.2.8</string>
     <key>NSHumanReadableCopyright</key>            <string>Free for personal use</string>
 </dict>
 </plist>
@@ -335,7 +335,7 @@ if [ -n "$TEST_AUDIO" ] && [ -f "$TEST_AUDIO" ]; then
              "$OUT/audiofile_arm64.o" "$OUT/ogg_vorbis_arm64.o" $SDK_OBJS_ARM64 $FRAMEWORKS
 
   UI_FAIL=0
-  for MODE in load drag grid; do
+  for MODE in load drag grid update; do
     if "$OUT/gui_repro" "$MODE" "$TEST_AUDIO" > "$OUT/gui_$MODE.log" 2>&1; then
       echo "  ✓ $MODE 路径正常"
     else
